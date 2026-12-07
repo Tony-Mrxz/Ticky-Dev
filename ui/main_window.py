@@ -1662,6 +1662,12 @@ class MainWindow(QWidget):
             if user32.RegisterHotKey(hwnd, 4, w_mods, w_vk):
                 self.registered_hotkeys[4] = "app_search"
 
+        # 5. Voice Command Shortcut
+        v_mods, v_vk = parse_shortcut_string(self.shortcuts.get("voice_command", "Alt+V"))
+        if v_vk:
+            if user32.RegisterHotKey(hwnd, 5, v_mods, v_vk):
+                self.registered_hotkeys[5] = "voice_command"
+
     def unregister_global_hotkeys(self):
         import sys
         if sys.platform != 'win32':
@@ -1688,6 +1694,15 @@ class MainWindow(QWidget):
             self._toggle_voice_dictation()
         elif action == "app_search":
             self._toggle_app_search()
+        elif action == "voice_command":
+            self._toggle_voice_command()
+
+    def _toggle_voice_command(self):
+        """Ensure the Notch HUD exists, then toggle push-to-command voice listening."""
+        from widgets.notch_widget import NotchWidget
+        if not self.notch_widget:
+            self.notch_widget = NotchWidget(self)
+        self.notch_widget.toggle_voice_command()
 
     def _toggle_voice_dictation(self):
         """Ensure the Notch HUD exists, then toggle smart voice dictation."""

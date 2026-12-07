@@ -339,6 +339,8 @@ class NotchSubPill(QWidget):
     def enterEvent(self, event):
         self.is_hovered = True
         if self.notch:
+            if hasattr(self.notch, "_cancel_voice_auto_return"):
+                self.notch._cancel_voice_auto_return()
             self.notch.sub_pill_leave_timer.stop()
             self.notch.sub_pill_hover_timer.stop()
             self.notch._is_hovered = True

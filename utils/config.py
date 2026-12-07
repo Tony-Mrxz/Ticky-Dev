@@ -278,13 +278,14 @@ def save_mic_device_id(value):
     save_config({"mic_device_id": value})
 
 def load_shortcuts(default_shortcuts=None):
-    """Load keyboard shortcuts mapping. Default includes Alt+T, Alt+Q, Alt+D, and Alt+W."""
+    """Load keyboard shortcuts mapping. Default includes Alt+T, Alt+Q, Alt+D, Alt+W, and Alt+V."""
     if default_shortcuts is None:
         default_shortcuts = {
             "toggle_window": "Alt+T",
             "new_task": "Alt+Q",
             "voice_dictation": "Alt+D",
             "app_search": "Alt+W",
+            "voice_command": "Alt+V",
         }
     data = load_config()
     saved = data.get("shortcuts", {})
@@ -447,6 +448,27 @@ def load_notch_shortcuts():
 def save_notch_shortcuts(shortcuts_list):
     """Save the notch dashboard shortcut tiles."""
     save_config({"notch_shortcuts": list(shortcuts_list or [])[:NOTCH_SHORTCUT_SLOTS]})
+
+
+def load_voice_commands_enabled(default_value=True):
+    """Load whether Ticky voice commands are enabled."""
+    return bool(load_config().get("voice_commands_enabled", default_value))
+
+
+def save_voice_commands_enabled(value: bool):
+    """Save whether Ticky voice commands are enabled."""
+    save_config({"voice_commands_enabled": bool(value)})
+
+
+def load_voice_wake_word_enabled(default_value=True):
+    """Load whether hands-free 'Ticky ...' wake-word listening is active in the background."""
+    return bool(load_config().get("voice_wake_word_enabled", default_value))
+
+
+def save_voice_wake_word_enabled(value: bool):
+    """Save whether hands-free 'Ticky ...' wake-word listening is active in the background."""
+    save_config({"voice_wake_word_enabled": bool(value)})
+
 
 
 

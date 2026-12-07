@@ -1520,6 +1520,57 @@ class SettingsWindow(QWidget):
         self._meter_timer.setInterval(50)
         self._meter_timer.timeout.connect(self._tick_mic_meter)
 
+        # Voice Commands settings inside the Voice & Microphone section
+        sep_vc1 = QFrame(dictation_section)
+        sep_vc1.setObjectName("SettingRowDivider")
+        sep_vc1.setFixedHeight(1)
+        dictation_inner.addWidget(sep_vc1)
+
+        vc_enable_row = QHBoxLayout()
+        vc_enable_col = QVBoxLayout()
+        vc_enable_col.setSpacing(1)
+        lbl_vc_enable = QLabel("Voice Commands", dictation_section)
+        lbl_vc_enable.setObjectName("SettingLabel")
+        lbl_vc_enable.setStyleSheet("font-weight: bold; font-size: 11px;")
+        lbl_vc_enable_desc = QLabel(
+            'Control Ticky by voice ("Ticky time", "Ticky show tasks", "Ticky set alarm at 7 PM")',
+            dictation_section,
+        )
+        lbl_vc_enable_desc.setObjectName("SettingDescription")
+        lbl_vc_enable_desc.setWordWrap(True)
+        lbl_vc_enable_desc.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 9px;")
+        vc_enable_col.addWidget(lbl_vc_enable)
+        vc_enable_col.addWidget(lbl_vc_enable_desc)
+        self.switch_voice_commands = ToggleSwitch(dictation_section)
+        self.switch_voice_commands.setChecked(config.load_voice_commands_enabled(True))
+        self.switch_voice_commands.toggled.connect(self.on_voice_commands_toggled)
+        vc_enable_row.addLayout(vc_enable_col, 1)
+        vc_enable_row.addWidget(self.switch_voice_commands, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        dictation_inner.addLayout(vc_enable_row)
+
+        vc_wake_row = QHBoxLayout()
+        vc_wake_col = QVBoxLayout()
+        vc_wake_col.setSpacing(1)
+        lbl_vc_wake = QLabel('Hands-Free "Ticky" Wake Word', dictation_section)
+        lbl_vc_wake.setObjectName("SettingLabel")
+        lbl_vc_wake.setStyleSheet("font-weight: bold; font-size: 11px;")
+        lbl_vc_wake_desc = QLabel(
+            'Listen quietly for "Ticky ..." without pressing a shortcut (runs locally offline)',
+            dictation_section,
+        )
+        lbl_vc_wake_desc.setObjectName("SettingDescription")
+        lbl_vc_wake_desc.setWordWrap(True)
+        lbl_vc_wake_desc.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 9px;")
+        vc_wake_col.addWidget(lbl_vc_wake)
+        vc_wake_col.addWidget(lbl_vc_wake_desc)
+        self.switch_voice_wake_word = ToggleSwitch(dictation_section)
+        self.switch_voice_wake_word.setChecked(config.load_voice_wake_word_enabled(True))
+        self.switch_voice_wake_word.setEnabled(self.switch_voice_commands.isChecked())
+        self.switch_voice_wake_word.toggled.connect(self.on_voice_wake_word_toggled)
+        vc_wake_row.addLayout(vc_wake_col, 1)
+        vc_wake_row.addWidget(self.switch_voice_wake_word, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        dictation_inner.addLayout(vc_wake_row)
+
         ai_content_layout.addWidget(ai_guide_section)
         ai_content_layout.addWidget(ai_creds_section)
         ai_content_layout.addWidget(dictation_section)
@@ -2180,6 +2231,23 @@ class SettingsWindow(QWidget):
         row4.addWidget(lbl_app_search)
         row4.addWidget(self.input_app_search_shortcut, 0, Qt.AlignmentFlag.AlignRight)
         inputs_inner.addLayout(row4)
+
+        sep_sc4 = QFrame(inputs_section)
+        sep_sc4.setObjectName("SettingRowDivider")
+        sep_sc4.setFixedHeight(1)
+        inputs_inner.addWidget(sep_sc4)
+
+        # 5. Voice Command Shortcut Row
+        row5 = QHBoxLayout()
+        lbl_voice_cmd = QLabel("Voice Command:", inputs_section)
+        lbl_voice_cmd.setObjectName("SettingLabel")
+        lbl_voice_cmd.setStyleSheet("font-weight: bold; font-size: 11px;")
+
+        self.input_voice_command_shortcut = ShortcutLineEdit(inputs_section)
+        self.input_voice_command_shortcut.setFixedWidth(180)
+        row5.addWidget(lbl_voice_cmd)
+        row5.addWidget(self.input_voice_command_shortcut, 0, Qt.AlignmentFlag.AlignRight)
+        inputs_inner.addLayout(row5)
         
         # Load values
         saved_shortcuts = config.load_shortcuts()
@@ -2187,6 +2255,7 @@ class SettingsWindow(QWidget):
         self.input_new_task_shortcut.setText(saved_shortcuts.get("new_task", "Alt+Q"))
         self.input_voice_dictation_shortcut.setText(saved_shortcuts.get("voice_dictation", "Alt+D"))
         self.input_app_search_shortcut.setText(saved_shortcuts.get("app_search", "Alt+W"))
+        self.input_voice_command_shortcut.setText(saved_shortcuts.get("voice_command", "Alt+V"))
         
         shortcut_content_layout.addWidget(shortcuts_guide_section)
         shortcut_content_layout.addWidget(inputs_section)
@@ -2740,6 +2809,23 @@ class SettingsWindow(QWidget):
         config.save_mic_device_id(self.combo_mic.currentData() or "")
         if self.isVisible():
             self._start_mic_meter()
+        notch = self._get_notch()
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.refresh_settings()
+
+    def on_voice_commands_toggled(self, checked):
+        config.save_voice_commands_enabled(bool(checked))
+        if hasattr(self, "switch_voice_wake_word"):
+            self.switch_voice_wake_word.setEnabled(bool(checked))
+        notch = self._get_notch()
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.refresh_settings()
+
+    def on_voice_wake_word_toggled(self, checked):
+        config.save_voice_wake_word_enabled(bool(checked))
+        notch = self._get_notch()
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.refresh_settings()
 
     # -- live mic level meter ------------------------------------------
     def _resolve_meter_device(self):
@@ -2752,6 +2838,9 @@ class SettingsWindow(QWidget):
 
     def _start_mic_meter(self):
         self._stop_mic_meter()
+        notch = self._get_notch()
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.set_external_mic_busy(True)
         device = self._resolve_meter_device()
         if device is None or device.isNull():
             return
@@ -2788,6 +2877,9 @@ class SettingsWindow(QWidget):
         self._meter_level = 0.0
         if hasattr(self, "mic_level_bar"):
             self.mic_level_bar.set_level(0.0)
+        notch = self._get_notch()
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.set_external_mic_busy(False)
 
     def _tick_mic_meter(self):
         io = self._meter_io
@@ -2866,12 +2958,14 @@ class SettingsWindow(QWidget):
         n_sc = self.input_new_task_shortcut.text().strip()
         d_sc = self.input_voice_dictation_shortcut.text().strip()
         s_sc = self.input_app_search_shortcut.text().strip()
+        v_sc = self.input_voice_command_shortcut.text().strip()
         
         config.save_shortcuts({
             "toggle_window": t_sc if t_sc and t_sc != "None" else "",
             "new_task": n_sc if n_sc and n_sc != "None" else "",
             "voice_dictation": d_sc if d_sc and d_sc != "None" else "",
             "app_search": s_sc if s_sc and s_sc != "None" else "",
+            "voice_command": v_sc if v_sc and v_sc != "None" else "",
         })
         
         if self.parent_window and hasattr(self.parent_window, 'register_global_hotkeys'):

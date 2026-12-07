@@ -73,7 +73,8 @@ SILENCE_RMS = 0.0004
 
 class WhisperWorkerThread(QThread):
     """Dedicated background thread for off-main-thread speech recognition."""
-    transcription_ready = Signal(str, int)  # (text, session_id)
+    transcription_ready = Signal(str, int)  # (text, session_id) for dictation
+    command_ready = Signal(str, int)        # (text, session_id) for voice commands
     error_occurred = Signal(str, int)
 
     def __init__(self, parent=None):
@@ -105,8 +106,9 @@ class WhisperWorkerThread(QThread):
             self.error_occurred.emit(str(exc), 0)
         return self._model
 
-    def enqueue(self, audio_data: np.ndarray, session_id: int):
-        self._queue.put((audio_data, session_id))
+    def enqueue(self, audio_data: np.ndarray, session_id: int, kind: str = "dictation",
+                initial_prompt: Optional[str] = None):
+        self._queue.put((audio_data, session_id, kind, initial_prompt))
 
     def run(self):
         # Asynchronously load model in this background thread without blocking the GUI
@@ -121,34 +123,63 @@ class WhisperWorkerThread(QThread):
             if item is None:
                 break
 
-            audio_data, session_id = item
+            if len(item) == 2:
+                audio_data, session_id = item
+                kind, initial_prompt = "dictation", None
+            else:
+                audio_data, session_id, kind, initial_prompt = item
+
             if self._model is None:
                 self.ensure_model()
             if self._model is None:
+                if kind == "command":
+                    self.command_ready.emit("", session_id)
                 continue
 
             try:
                 # Transcribe with tuned Silero Voice Activity Detection (VAD) filter
                 vad_params = {
-                    "threshold": 0.55,
+                    "threshold": 0.55 if kind == "dictation" else 0.58,
                     "min_silence_duration_ms": 350,
                     "speech_pad_ms": 150,
-                    "min_speech_duration_ms": 250,
+                    "min_speech_duration_ms": 220 if kind == "command" else 250,
                 }
-                segments, _ = self._model.transcribe(
-                    audio_data,
-                    language="en",
-                    vad_filter=True,
-                    vad_parameters=vad_params,
-                    beam_size=1,
-                    temperature=0.0,
-                )
-                text = " ".join(s.text.strip() for s in segments).strip()
-                if text:
+                kwargs = {
+                    "language": "en",
+                    "vad_filter": True,
+                    "vad_parameters": vad_params,
+                    "beam_size": 1,
+                    "temperature": 0.0,
+                }
+                if kind == "command":
+                    kwargs["condition_on_previous_text"] = False
+                    kwargs["no_speech_threshold"] = 0.55
+                    kwargs["log_prob_threshold"] = -1.0
+                    if initial_prompt:
+                        kwargs["initial_prompt"] = initial_prompt
+
+                segments, _ = self._model.transcribe(audio_data, **kwargs)
+                kept = []
+                for s in segments:
+                    if kind == "command":
+                        if getattr(s, "no_speech_prob", 0.0) > 0.65:
+                            continue
+                        if getattr(s, "avg_logprob", 0.0) < -1.25:
+                            continue
+                    txt = (s.text or "").strip()
+                    if txt:
+                        kept.append(txt)
+                text = " ".join(kept).strip()
+                if kind == "command":
+                    _dbg(f"whisper-command session={session_id} text={text!r}")
+                    self.command_ready.emit(text, session_id)
+                elif text:
                     _dbg(f"whisper-result session={session_id} text={text!r}")
                     self.transcription_ready.emit(text, session_id)
             except Exception as exc:
-                _dbg(f"whisper-exc session={session_id} err={exc!r}")
+                _dbg(f"whisper-exc session={session_id} kind={kind} err={exc!r}")
+                if kind == "command":
+                    self.command_ready.emit("", session_id)
                 self.error_occurred.emit(str(exc), session_id)
 
     def stop(self):
@@ -223,6 +254,10 @@ class DictationService(QObject):
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+    @property
+    def worker(self) -> WhisperWorkerThread:
+        return self._worker
+
     @property
     def state(self) -> DictationState:
         return self._state

@@ -239,15 +239,26 @@ class WindowsMediaBackend(BaseMediaBackend):
             can_prev = ctrls.is_previous_enabled if ctrls else True
             can_seek = False # Seek support check if available
 
-            # Timeline
+            # Timeline (extrapolate from last_updated_time while actively playing for tight lyric sync)
             progress_ms = 0
             duration_ms = 0
             if timeline:
                 try:
-                    if hasattr(timeline.position, 'total_seconds'):
-                        progress_ms = int(timeline.position.total_seconds() * 1000)
                     if hasattr(timeline.end_time, 'total_seconds'):
-                        duration_ms = int(timeline.end_time.total_seconds() * 1000)
+                        duration_ms = max(0, int(timeline.end_time.total_seconds() * 1000))
+                    if hasattr(timeline.position, 'total_seconds'):
+                        progress_ms = max(0, int(timeline.position.total_seconds() * 1000))
+                        last_upd = getattr(timeline, "last_updated_time", None)
+                        if is_playing and last_upd is not None and getattr(last_upd, "year", 1900) >= 2000:
+                            import datetime
+                            now_utc = datetime.datetime.now(datetime.timezone.utc)
+                            if last_upd.tzinfo is None:
+                                last_upd = last_upd.replace(tzinfo=datetime.timezone.utc)
+                            elapsed_ms = int((now_utc - last_upd).total_seconds() * 1000)
+                            if 0 <= elapsed_ms <= 600000:
+                                progress_ms += elapsed_ms
+                        if duration_ms > 0:
+                            progress_ms = min(progress_ms, duration_ms)
                 except Exception:
                     pass
 

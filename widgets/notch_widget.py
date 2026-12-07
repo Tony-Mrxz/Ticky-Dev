@@ -56,6 +56,7 @@ from widgets.notch_dashboard import (
     SCREEN_APP_ROWS as DASHBOARD_APP_ROWS,
 )
 from utils.dictation_service import DictationService, DictationState
+from utils.voice_command_service import VoiceCommandService
 from utils import text_inject
 from utils import bucket_service
 from widgets.notch_bucket import (
@@ -68,6 +69,10 @@ from widgets.notch_bucket import (
     BUCKET_UNHOVER_TIMEOUT_MS,
 )
 from utils.screen_time import ScreenTimeService
+from utils.lyrics_service import (
+    LyricsService, find_lyric_window, has_non_latin_script,
+    has_indic_script, transliterate_to_roman,
+)
 from utils.web_search import open_url
 from utils.version import APP_VERSION
 
@@ -82,6 +87,9 @@ MEDIA_PAUSE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="
 </svg>"""
 MEDIA_NEXT_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
 <path d="m14.58 11.19-7-5c-.31-.22-.71-.25-1.04-.08S6 6.62 6 7v10c0 .37.21.72.54.89.14.07.3.11.46.11.21 0 .41-.06.58-.19l7-5c.26-.19.42-.49.42-.81s-.16-.63-.42-.81M16 6h2v12h-2z"></path>
+</svg>"""
+MEDIA_LYRICS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
+<path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2M4 18V6h16v12z"></path><path d="M6 10h3v2H6z"></path><path d="M11 10h7v2h-7z"></path><path d="M15 14h3v2h-3z"></path><path d="M6 14h7v2H6z"></path>
 </svg>"""
 
 BUCKET_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
@@ -303,14 +311,38 @@ class NotchWidget(QWidget):
         self.hover_media_prev = False
         self.hover_media_play = False
         self.hover_media_next = False
+        self.hover_media_lyrics = False
+        self.hover_media_art = False
+        self.hover_media_script = False
         self.hover_media_close = False
         self.media_prev_rect = QRect()
         self.media_play_rect = QRect()
         self.media_next_rect = QRect()
+        self.media_lyrics_rect = QRect()
+        self.media_art_rect = QRect()
+        self.media_script_rect = QRect()
         self.media_close_rect = QRect()
         self.media_block_rect = QRect()
         self._media_row_left_x = 0.0
         self.media_suspended = False
+        self.media_lyrics_active = False
+        self.media_lyrics_romanize = True  # Spotify-style Tenglish/Romanized lyrics by default
+        self._media_last_tick_ts = 0.0
+        self._lyrics_track_key = ""
+        self._lyrics_loading = False
+        self._lyrics_data = None
+        self.lyrics_service = LyricsService(self)
+        self.lyrics_service.lyrics_loaded.connect(self._on_lyrics_loaded)
+
+        # Smooth vertical glide & crossfade animation when lyric line changes
+        self._lyrics_slide_progress = 1.0
+        self._lyrics_anim_last_idx = None
+        self._lyrics_anim_last_key = ""
+        self._lyrics_anim_dir = 1
+        self._lyrics_out_top_line = ""
+        self._lyrics_slide_anim = QPropertyAnimation(self, b"lyrics_slide_progress", self)
+        self._lyrics_slide_anim.setDuration(280)
+        self._lyrics_slide_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         self.media_poll_timer = QTimer(self)
         self.media_poll_timer.setInterval(2500)
@@ -341,6 +373,22 @@ class NotchWidget(QWidget):
         self.dictation_abort_timer.setSingleShot(True)
         self.dictation_abort_timer.setInterval(3500)
         self.dictation_abort_timer.timeout.connect(self._on_dictation_timeout_abort)
+
+        # Voice commands ("Ticky ..." wake-word & push-to-command hotkey)
+        self.voice_command_in_notch = False
+        self._voice_wake_processing = False
+        self._voice_restore_snapshot = None
+        self._voice_auto_return_active = False
+        self._voice_auto_return_timer = QTimer(self)
+        self._voice_auto_return_timer.setSingleShot(True)
+        self._voice_auto_return_timer.timeout.connect(self._on_voice_auto_return_timeout)
+
+        self.voice_command_service = VoiceCommandService(self.dictation_service, parent=self)
+        self.voice_command_service.command_recognized.connect(self.execute_voice_command)
+        self.voice_command_service.active_state_changed.connect(self._on_voice_cmd_state_changed)
+        self.voice_command_service.levels_updated.connect(self._on_voice_cmd_levels)
+        self.voice_command_service.wake_processing.connect(self._on_voice_wake_processing)
+        self.voice_command_service.feedback_message.connect(self._on_voice_cmd_feedback)
 
         self.add_expand_anim = QPropertyAnimation(self, b"add_expand_progress", self)
         self.add_expand_anim.setDuration(220)
@@ -819,6 +867,15 @@ class NotchWidget(QWidget):
         self._complete_row_progress = val
         self.update()
 
+    @Property(float)
+    def lyrics_slide_progress(self):
+        return getattr(self, "_lyrics_slide_progress", 1.0)
+
+    @lyrics_slide_progress.setter
+    def lyrics_slide_progress(self, val):
+        self._lyrics_slide_progress = max(0.0, min(1.0, float(val)))
+        self.update()
+
     def apply_notch_style(self):
         """Called by main window when themes or settings refresh."""
         self.hover_w = self.calc_expanded_width()
@@ -1013,6 +1070,8 @@ class NotchWidget(QWidget):
                     or getattr(self, "task_collapsing", False)
                     or getattr(self, "active_reminder_alert", None) is not None
                     or getattr(self, "active_update_alert", None) is not None
+                    or getattr(self, "_voice_auto_return_active", False)
+                    or getattr(self, "voice_command_in_notch", False)
                     or (hasattr(self, "task_peek_restore_timer") and self.task_peek_restore_timer.isActive())
                     or (hasattr(self, "time_peek_restore_timer") and self.time_peek_restore_timer.isActive())
                     or (hasattr(self, "sub_pill_leave_timer") and self.sub_pill_leave_timer.isActive())
@@ -1242,7 +1301,19 @@ class NotchWidget(QWidget):
         """Stop the media player row: polling, timeline, hit rects and sub-pill highlight."""
         self.media_in_notch = False
         self.media_suspended = False
+        self.media_lyrics_active = False
         self._media_row_left_x = 0.0
+        self._media_last_tick_ts = 0.0
+        self._lyrics_loading = False
+        self._lyrics_data = None
+        self._lyrics_track_key = ""
+        # Reset smooth lyric animation state on track change or clear
+        self._lyrics_anim_last_idx = None
+        self._lyrics_anim_last_key = ""
+        self._lyrics_out_top_line = ""
+        self._lyrics_slide_progress = 1.0
+        if hasattr(self, "_lyrics_slide_anim"):
+            self._lyrics_slide_anim.stop()
         self.notch_page = 0
         self.page_dot_rects = []
         if hasattr(self, "weather_widget") and self.weather_widget:
@@ -1253,13 +1324,20 @@ class NotchWidget(QWidget):
             self.media_poll_timer.stop()
         if hasattr(self, "media_timeline_timer"):
             self.media_timeline_timer.stop()
+            self.media_timeline_timer.setInterval(1000)
         self.hover_media_prev = False
         self.hover_media_play = False
         self.hover_media_next = False
+        self.hover_media_lyrics = False
+        self.hover_media_art = False
+        self.hover_media_script = False
         self.hover_media_close = False
         self.media_prev_rect = QRect()
         self.media_play_rect = QRect()
         self.media_next_rect = QRect()
+        self.media_lyrics_rect = QRect()
+        self.media_art_rect = QRect()
+        self.media_script_rect = QRect()
         self.media_close_rect = QRect()
         self.media_block_rect = QRect()
         if hasattr(self, "sub_pill") and self.sub_pill and hasattr(self.sub_pill.toolbar, "btn_music"):
@@ -1271,15 +1349,18 @@ class NotchWidget(QWidget):
         before transitioning into entering_mode
         ('ai_chat', 'notes', 'timer', 'tasks', 'creation', 'dictation', 'idle').
         """
-        # 0. Exit voice dictation mode
+        # 0. Exit voice dictation or voice-command HUD mode
         if getattr(self, "dictation_in_notch", False) and entering_mode != "dictation":
             self.dictation_in_notch = False
+            self.voice_command_in_notch = False
             self.dictation_levels = []
             self.dictation_partial = ""
             self.hover_dictation_cancel = False
             self.dictation_cancel_rect = QRect()
             if hasattr(self, "dictation_service") and self.dictation_service.is_active:
                 self.dictation_service.cancel()
+            if hasattr(self, "voice_command_service") and self.voice_command_service.is_active_command:
+                self.voice_command_service.cancel_active()
 
         # 1. Exit AI chat mode
         if getattr(self, "ai_chat_in_notch", False) and entering_mode != "ai_chat":
@@ -2851,6 +2932,8 @@ class NotchWidget(QWidget):
     MEDIA_ART_GAP = 10.0
     MEDIA_STANDALONE_W = 300.0
     MEDIA_STANDALONE_H = 78.0
+    MEDIA_LYRICS_W = 490.0
+    MEDIA_LYRICS_H = 108.0
     MEDIA_TIMER_GAP = 16.0
     TIMER_NOTCH_HEIGHT = 50
     NOTCH_ROW_HEIGHT = 64  # one expanded row, the stage height before the dashboard blocks
@@ -2858,6 +2941,8 @@ class NotchWidget(QWidget):
     def expanded_row_height(self):
         """Height of the expanded row — the album art block needs the taller media stage, while timer uses compact height."""
         if getattr(self, "media_in_notch", False):
+            if getattr(self, "media_lyrics_active", False):
+                return int(self.MEDIA_LYRICS_H)
             return int(self.MEDIA_STANDALONE_H)
         if getattr(self, "timer_in_notch", False):
             return int(self.TIMER_NOTCH_HEIGHT)
@@ -2865,7 +2950,8 @@ class NotchWidget(QWidget):
 
     def media_block_width(self):
         """Width of the [album art + info box] block reserved next to the timer row."""
-        return self.MEDIA_STANDALONE_W - 2 * self.MEDIA_EDGE_MARGIN
+        target_w = self.MEDIA_LYRICS_W if getattr(self, "media_lyrics_active", False) else self.MEDIA_STANDALONE_W
+        return target_w - 2 * self.MEDIA_EDGE_MARGIN
 
     def media_timer_combined(self):
         """True when the media player and a timer share the expanded notch."""
@@ -2915,7 +3001,9 @@ class NotchWidget(QWidget):
                 self.timer_stopped_collapse_timer.stop()
             self.update_notch_timer_geometry()
         else:
-            self.animate_to(int(self.MEDIA_STANDALONE_W), int(self.MEDIA_STANDALONE_H))
+            target_w = int(self.MEDIA_LYRICS_W if getattr(self, "media_lyrics_active", False) else self.MEDIA_STANDALONE_W)
+            target_h = int(self.MEDIA_LYRICS_H if getattr(self, "media_lyrics_active", False) else self.MEDIA_STANDALONE_H)
+            self.animate_to(target_w, target_h)
 
         if hasattr(self, "sub_pill") and self.sub_pill:
             self.sub_pill.set_vertical_mode(False)
@@ -2923,6 +3011,8 @@ class NotchWidget(QWidget):
                 self.sub_pill.toolbar.btn_music.setActive(True)
             self.sub_pill.hide_animated()
 
+        self._media_last_tick_ts = time.monotonic()
+        self.media_timeline_timer.setInterval(200 if getattr(self, "media_lyrics_active", False) else 1000)
         self.poll_notch_media()
         self.media_poll_timer.start()
         self.media_timeline_timer.start()
@@ -2934,12 +3024,59 @@ class NotchWidget(QWidget):
         else:
             self.show_media_in_notch()
 
+    def toggle_media_lyrics(self):
+        """Toggle live synced lyrics view inside the expanded media player."""
+        if not getattr(self, "media_in_notch", False):
+            return
+        self.media_lyrics_active = not getattr(self, "media_lyrics_active", False)
+        self.hover_media_prev = False
+        self.hover_media_play = False
+        self.hover_media_next = False
+        self.hover_media_lyrics = False
+        self.hover_media_art = False
+        self._media_last_tick_ts = time.monotonic()
+        if hasattr(self, "media_timeline_timer"):
+            self.media_timeline_timer.setInterval(200 if self.media_lyrics_active else 1000)
+        if self.media_lyrics_active:
+            self._request_current_track_lyrics()
+        self.update_media_geometry()
+        self.update()
+
+    def _request_current_track_lyrics(self):
+        """Lookup or fetch synced lyrics for the active media track."""
+        if not getattr(self, "media_in_notch", False) or not getattr(self, "media_lyrics_active", False):
+            return
+        title = (self.media_title or "").strip()
+        artist = (self.media_artist or "").strip()
+        album = (self.media_album or "").strip()
+        key = self.lyrics_service.make_track_key(title, artist, album)
+        self._lyrics_track_key = key
+        if not title or title.lower() in ("no active playback", "not playing", "unknown track"):
+            self._lyrics_loading = False
+            self._lyrics_data = None
+            return
+        cached = self.lyrics_service.request_lyrics(title, artist, album, self.media_duration_ms)
+        if cached is not None:
+            self._lyrics_loading = False
+            self._lyrics_data = cached
+        else:
+            self._lyrics_loading = True
+            self._lyrics_data = None
+
+    def _on_lyrics_loaded(self, track_key: str, result: object):
+        if track_key == getattr(self, "_lyrics_track_key", ""):
+            self._lyrics_loading = False
+            self._lyrics_data = result
+            self.update()
+
     def update_media_geometry(self):
         """Resize the notch for the media row, alone or beside an active timer."""
         if self.timer_in_notch:
             self.update_notch_timer_geometry()
             return
-        self.animate_to(int(self.MEDIA_STANDALONE_W), int(self.MEDIA_STANDALONE_H))
+        target_w = int(self.MEDIA_LYRICS_W if getattr(self, "media_lyrics_active", False) else self.MEDIA_STANDALONE_W)
+        target_h = int(self.MEDIA_LYRICS_H if getattr(self, "media_lyrics_active", False) else self.MEDIA_STANDALONE_H)
+        self.animate_to(target_w, target_h)
         if hasattr(self, "sub_pill") and self.sub_pill:
             self.sub_pill._refresh_active_highlights()
         self.ensure_stays_on_top()
@@ -3013,9 +3150,15 @@ class NotchWidget(QWidget):
         self.media_is_playing = data.get("is_playing", False)
         self.media_progress_ms = data.get("progress_ms", 0)
         self.media_duration_ms = data.get("duration_ms", 0)
+        self._media_last_tick_ts = time.monotonic()
         self.media_can_prev = data.get("can_prev", True)
         self.media_can_next = data.get("can_next", True)
         self.media_can_play = data.get("can_play", True) or data.get("can_pause", True)
+
+        if getattr(self, "media_lyrics_active", False):
+            cur_key = self.lyrics_service.make_track_key(self.media_title, self.media_artist, self.media_album)
+            if cur_key != getattr(self, "_lyrics_track_key", ""):
+                self._request_current_track_lyrics()
 
         art_bytes = data.get("album_art_bytes")
         art_url = data.get("album_art_url")
@@ -3051,25 +3194,40 @@ class NotchWidget(QWidget):
 
     def _on_notch_media_timeline_tick(self):
         if not getattr(self, "media_in_notch", False) or not self.media_is_playing:
+            self._media_last_tick_ts = time.monotonic()
             return
-        self.media_progress_ms += 1000
+        now = time.monotonic()
+        last = getattr(self, "_media_last_tick_ts", 0.0)
+        dt_ms = int((now - last) * 1000) if last > 0 else self.media_timeline_timer.interval()
+        dt_ms = max(0, min(2500, dt_ms))
+        self._media_last_tick_ts = now
+        self.media_progress_ms += dt_ms
         if self.media_duration_ms > 0 and self.media_progress_ms >= self.media_duration_ms:
             self.media_progress_ms = 0
             self.poll_notch_media()
         self.update()
 
     def _media_button_hover_flags(self, pos):
-        """Refresh prev/play/next hover state; returns (any media button hovered, state changed)."""
+        """Refresh prev/play/next/lyrics/art/script hover state; returns (any media button hovered, state changed)."""
         new_prev = hasattr(self, "media_prev_rect") and self.media_prev_rect.contains(pos)
         new_play = hasattr(self, "media_play_rect") and self.media_play_rect.contains(pos)
         new_next = hasattr(self, "media_next_rect") and self.media_next_rect.contains(pos)
+        new_lyrics = hasattr(self, "media_lyrics_rect") and self.media_lyrics_rect.contains(pos)
+        new_art = hasattr(self, "media_art_rect") and self.media_art_rect.contains(pos)
+        new_script = hasattr(self, "media_script_rect") and self.media_script_rect.contains(pos)
         changed = (new_prev != self.hover_media_prev or
                    new_play != self.hover_media_play or
-                   new_next != self.hover_media_next)
+                   new_next != self.hover_media_next or
+                   new_lyrics != getattr(self, "hover_media_lyrics", False) or
+                   new_art != getattr(self, "hover_media_art", False) or
+                   new_script != getattr(self, "hover_media_script", False))
         self.hover_media_prev = new_prev
         self.hover_media_play = new_play
         self.hover_media_next = new_next
-        return (new_prev or new_play or new_next), changed
+        self.hover_media_lyrics = new_lyrics
+        self.hover_media_art = new_art
+        self.hover_media_script = new_script
+        return (new_prev or new_play or new_next or new_lyrics or new_art or new_script), changed
 
     def notch_media_play_pause(self):
         from utils.spotify import SpotifyWorker
@@ -3092,16 +3250,21 @@ class NotchWidget(QWidget):
         self.spawn_notch_worker(worker)
 
     def draw_media_in_notch(self, painter, w, h, opacity, accent_color, left_x=None):
-        """Draws square album art on left, and styled container box on right with title, author, timeline, media controls."""
+        """Draws square album art on left, and styled container box on right (song controls or 3-line live lyrics)."""
         if opacity <= 0.001:
             return
 
         font_family = config.load_font_family("DM Sans")
+        lyrics_mode = bool(getattr(self, "media_lyrics_active", False))
 
-        # 1. Square Album Cover (static / non-moving, 56x56 with 8px rounded corners)
+        # 1. Square Album Cover (56x56 with 8px rounded corners)
         art_size = self.MEDIA_ART_SIZE
         art_x = self.MEDIA_EDGE_MARGIN if left_x is None else float(left_x)
-        art_y = max(8.0, (h - art_size) / 2.0)
+        if lyrics_mode:
+            total_left_h = art_size + 4.0 + 20.0  # Album art + gap + prev/next buttons underneath
+            art_y = max(8.0, (h - total_left_h) / 2.0)
+        else:
+            art_y = max(8.0, (h - art_size) / 2.0)
         art_rect = QRectF(art_x, art_y, art_size, art_size)
 
         if self.media_album_pixmap and not self.media_album_pixmap.isNull():
@@ -3140,13 +3303,74 @@ class NotchWidget(QWidget):
             painter.setPen(QColor(accent_color))
             painter.drawText(art_rect, Qt.AlignmentFlag.AlignCenter, "🎵")
 
-        # 2. Styled Container Box for Right Stack (matches album cover height exactly)
+        if lyrics_mode:
+            # Album cover becomes hover-to-play/pause in lyrics mode
+            self.media_art_rect = QRect(int(art_x), int(art_y), int(art_size), int(art_size))
+            self.media_play_rect = self.media_art_rect
+            if getattr(self, "hover_media_art", False) or self.hover_media_play:
+                painter.save()
+                art_clip = QPainterPath()
+                art_clip.addRoundedRect(art_rect, 8.0, 8.0)
+                painter.setClipPath(art_clip)
+                painter.fillRect(art_rect, QColor(0, 0, 0, int(145 * opacity)))
+                ov_size = 24.0
+                ov_rect = QRectF(
+                    art_x + (art_size - ov_size) / 2.0,
+                    art_y + (art_size - ov_size) / 2.0,
+                    ov_size,
+                    ov_size,
+                )
+                ov_svg = (MEDIA_PAUSE_SVG if self.media_is_playing else MEDIA_PLAY_SVG).replace(
+                    "COLOR_PLACEHOLDER", "#FFFFFF"
+                )
+                QSvgRenderer(QByteArray(ov_svg.encode("utf-8"))).render(painter, ov_rect)
+                painter.restore()
+
+            # Two buttons directly below album cover matching its exact width (56px)
+            ctrl_y = art_y + art_size + 4.0
+            ctrl_h = 20.0
+            btn_gap = 4.0
+            btn_w = (art_size - btn_gap) / 2.0
+
+            prev_btn_rect = QRectF(art_x, ctrl_y, btn_w, ctrl_h)
+            next_btn_rect = QRectF(art_x + btn_w + btn_gap, ctrl_y, btn_w, ctrl_h)
+            self.media_prev_rect = QRect(int(prev_btn_rect.x()), int(ctrl_y), int(btn_w), int(ctrl_h))
+            self.media_next_rect = QRect(int(next_btn_rect.x()), int(ctrl_y), int(btn_w), int(ctrl_h))
+
+            for b_rect, hovered, svg_tmpl in (
+                (prev_btn_rect, self.hover_media_prev, MEDIA_PREV_SVG),
+                (next_btn_rect, self.hover_media_next, MEDIA_NEXT_SVG),
+            ):
+                bg_c = QColor(255, 255, 255, int((44 if hovered else 18) * opacity))
+                br_c = QColor(255, 255, 255, int((65 if hovered else 24) * opacity))
+                painter.setBrush(QBrush(bg_c))
+                painter.setPen(QPen(br_c, 0.8))
+                painter.drawRoundedRect(b_rect, 5.0, 5.0)
+                ic_s = 14.0
+                ic_rect = QRectF(
+                    b_rect.x() + (b_rect.width() - ic_s) / 2.0,
+                    b_rect.y() + (b_rect.height() - ic_s) / 2.0,
+                    ic_s,
+                    ic_s,
+                )
+                ic_col = QColor(255, 255, 255, int((255 if hovered else 210) * opacity))
+                svg_data = svg_tmpl.replace("COLOR_PLACEHOLDER", ic_col.name())
+                QSvgRenderer(QByteArray(svg_data.encode("utf-8"))).render(painter, ic_rect)
+
+            box_h = art_size + 4.0 + ctrl_h
+        else:
+            self.media_art_rect = QRect()
+            box_h = art_size  # Same height as album cover!
+
+        # Clear script-toggle hitbox unless lyrics mode is active and displays it
+        self.media_script_rect = QRect()
+
+        # 2. Styled Container Box for Right Stack
         box_x = art_x + art_size + self.MEDIA_ART_GAP
         box_y = art_y
-        box_h = art_size  # Same height as album cover!
-        box_w = max(130.0, w - box_x - self.MEDIA_EDGE_MARGIN)  # Symmetrical right gap matching left gap
+        box_w = max(130.0, w - box_x - self.MEDIA_EDGE_MARGIN)
         box_rect = QRectF(box_x, box_y, box_w, box_h)
-        self.media_block_rect = QRect(int(art_x), int(art_y), int(box_x + box_w - art_x), int(art_size))
+        self.media_block_rect = QRect(int(art_x), int(art_y), int(box_x + box_w - art_x), int(box_h))
 
         # Draw subtle styled card background for the box
         box_bg = QColor(theme.SEC_CARD_COLOR)
@@ -3161,11 +3385,14 @@ class NotchWidget(QWidget):
         painter.setPen(QPen(box_border, 1.0))
         painter.drawRoundedRect(box_rect, 8.0, 8.0)
 
-        # Inner dimensions
+        if lyrics_mode:
+            self._draw_media_lyrics_box(painter, box_rect, opacity, accent_color, font_family)
+            return
+
+        # Inner dimensions (Normal track info + controls + lyrics toggle)
         pad_x = 10.0
         inner_x = box_x + pad_x
         inner_w = box_w - (2.0 * pad_x)
-        inner_cx = box_x + (box_w / 2.0)
 
         # Title: 10 chars is enough and rest ...
         raw_title = (self.media_title or "Not Playing").strip()
@@ -3174,10 +3401,7 @@ class NotchWidget(QWidget):
         else:
             display_title = raw_title
 
-        font_title = QFont()
-        font_title.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
-        font_title.setPointSize(9.5)
-        font_title.setWeight(QFont.Weight.Bold)
+        font_title = self._make_media_text_font(display_title, font_family, 9.5, QFont.Weight.Bold)
         painter.setFont(font_title)
         title_col = QColor(theme.TEXT_PRIMARY)
         title_col.setAlphaF(opacity)
@@ -3186,10 +3410,7 @@ class NotchWidget(QWidget):
 
         # Author / Artist (readable crisp subtitle)
         raw_artist = (self.media_artist or "Unknown").strip()
-        font_artist = QFont()
-        font_artist.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
-        font_artist.setPointSize(8.8)
-        font_artist.setWeight(QFont.Weight.Medium)
+        font_artist = self._make_media_text_font(raw_artist, font_family, 8.8, QFont.Weight.Medium)
         painter.setFont(font_artist)
         fm_artist = QFontMetrics(font_artist)
         display_artist = fm_artist.elidedText(raw_artist, Qt.TextElideMode.ElideRight, int(inner_w))
@@ -3198,45 +3419,220 @@ class NotchWidget(QWidget):
         painter.setPen(artist_col)
         painter.drawText(QPointF(inner_x, box_y + 26.5), display_artist)
 
-        # Media Controls centered horizontally, larger icons, no background, brighter white on hover
+        # Media Controls + Lyrics button on right side
         controls_cy = box_y + 41.0
 
         play_size = 23.0
         prev_size = 21.0
         next_size = 21.0
+        lyrics_size = 21.0
 
-        prev_cx = inner_cx - 36.0
-        next_cx = inner_cx + 36.0
+        prev_cx = inner_x + inner_w * 0.14
+        play_cx = inner_x + inner_w * 0.39
+        next_cx = inner_x + inner_w * 0.64
+        lyrics_cx = inner_x + inner_w * 0.89
 
-        play_rect = QRectF(inner_cx - (play_size / 2.0), controls_cy - (play_size / 2.0), play_size, play_size)
         prev_rect = QRectF(prev_cx - (prev_size / 2.0), controls_cy - (prev_size / 2.0), prev_size, prev_size)
+        play_rect = QRectF(play_cx - (play_size / 2.0), controls_cy - (play_size / 2.0), play_size, play_size)
         next_rect = QRectF(next_cx - (next_size / 2.0), controls_cy - (next_size / 2.0), next_size, next_size)
+        lyrics_rect = QRectF(lyrics_cx - (lyrics_size / 2.0), controls_cy - (lyrics_size / 2.0), lyrics_size, lyrics_size)
 
-        self.media_prev_rect = QRect(int(prev_cx - 16), int(controls_cy - 14), 32, 28)
-        self.media_play_rect = QRect(int(inner_cx - 16), int(controls_cy - 14), 32, 28)
-        self.media_next_rect = QRect(int(next_cx - 16), int(controls_cy - 14), 32, 28)
+        self.media_prev_rect = QRect(int(prev_cx - 15), int(controls_cy - 14), 30, 28)
+        self.media_play_rect = QRect(int(play_cx - 15), int(controls_cy - 14), 30, 28)
+        self.media_next_rect = QRect(int(next_cx - 15), int(controls_cy - 14), 30, 28)
+        self.media_lyrics_rect = QRect(int(lyrics_cx - 15), int(controls_cy - 14), 30, 28)
         self.media_close_rect = QRect()
 
-        # Brighter white on hover, no background
         prev_col = QColor(255, 255, 255, int(255 * opacity)) if self.hover_media_prev else QColor(200, 205, 215, int(210 * opacity))
         play_col = QColor(255, 255, 255, int(255 * opacity)) if self.hover_media_play else QColor(220, 225, 235, int(225 * opacity))
         next_col = QColor(255, 255, 255, int(255 * opacity)) if self.hover_media_next else QColor(200, 205, 215, int(210 * opacity))
+        lyr_col = QColor(accent_color) if getattr(self, "hover_media_lyrics", False) else QColor(200, 205, 215, int(210 * opacity))
+        lyr_col.setAlpha(int((255 if getattr(self, "hover_media_lyrics", False) else 210) * opacity))
 
-        # Render Previous
-        colored_prev = MEDIA_PREV_SVG.replace("COLOR_PLACEHOLDER", prev_col.name())
-        renderer_prev = QSvgRenderer(QByteArray(colored_prev.encode("utf-8")))
-        renderer_prev.render(painter, prev_rect)
-
-        # Render Play / Pause
+        QSvgRenderer(QByteArray(MEDIA_PREV_SVG.replace("COLOR_PLACEHOLDER", prev_col.name()).encode("utf-8"))).render(painter, prev_rect)
         icon_svg = MEDIA_PAUSE_SVG if self.media_is_playing else MEDIA_PLAY_SVG
-        colored_play = icon_svg.replace("COLOR_PLACEHOLDER", play_col.name())
-        renderer_play = QSvgRenderer(QByteArray(colored_play.encode("utf-8")))
-        renderer_play.render(painter, play_rect)
+        QSvgRenderer(QByteArray(icon_svg.replace("COLOR_PLACEHOLDER", play_col.name()).encode("utf-8"))).render(painter, play_rect)
+        QSvgRenderer(QByteArray(MEDIA_NEXT_SVG.replace("COLOR_PLACEHOLDER", next_col.name()).encode("utf-8"))).render(painter, next_rect)
+        QSvgRenderer(QByteArray(MEDIA_LYRICS_SVG.replace("COLOR_PLACEHOLDER", lyr_col.name()).encode("utf-8"))).render(painter, lyrics_rect)
 
-        # Render Next
-        colored_next = MEDIA_NEXT_SVG.replace("COLOR_PLACEHOLDER", next_col.name())
-        renderer_next = QSvgRenderer(QByteArray(colored_next.encode("utf-8")))
-        renderer_next.render(painter, next_rect)
+    @staticmethod
+    def _make_media_text_font(text: str, base_family: str, point_size: float, weight: QFont.Weight) -> QFont:
+        """Select Indic-capable OpenType font ('Nirmala UI') first when text contains non-Latin script."""
+        f = QFont()
+        if has_non_latin_script(text):
+            f.setFamilies(["Nirmala UI", "Nirmala Text", "Segoe UI", base_family, "sans-serif"])
+        else:
+            f.setFamilies([base_family, "Nirmala UI", "Segoe UI", "Arial", "sans-serif"])
+        f.setPointSizeF(point_size)
+        f.setWeight(weight)
+        return f
+
+    def _fit_lyric_font(self, text: str, base_family: str, start_pt: float, min_pt: float, weight: QFont.Weight, max_w: float):
+        """Scale lyric font down slightly for long lines so full lyrics display without awkward '...' truncation."""
+        pt = start_pt
+        while pt > min_pt:
+            font = self._make_media_text_font(text, base_family, pt, weight)
+            if QFontMetrics(font).horizontalAdvance(text) <= max_w:
+                return font
+            pt -= 0.4
+        return self._make_media_text_font(text, base_family, min_pt, weight)
+
+    def _draw_media_lyrics_box(self, painter, box_rect: QRectF, opacity: float, accent_color: QColor, font_family: str):
+        """Render 3 synced lyric lines (Tenglish/Romanized by default, toggleable to Native) + lyrics toggle."""
+        bx, by, bw, bh = box_rect.x(), box_rect.y(), box_rect.width(), box_rect.height()
+
+        # Top-right lyrics toggle button (reverts back to track controls)
+        lyr_icon_size = 15.0
+        lyr_x = bx + bw - lyr_icon_size - 7.0
+        lyr_y = by + 6.0
+        lyr_rect = QRectF(lyr_x, lyr_y, lyr_icon_size, lyr_icon_size)
+        self.media_lyrics_rect = QRect(int(lyr_x - 5), int(lyr_y - 4), int(lyr_icon_size + 10), int(lyr_icon_size + 8))
+        self.media_close_rect = QRect()
+
+        lyr_col = QColor(255, 255, 255) if getattr(self, "hover_media_lyrics", False) else QColor(accent_color)
+        lyr_col.setAlpha(int((255 if getattr(self, "hover_media_lyrics", False) else 225) * opacity))
+        QSvgRenderer(QByteArray(MEDIA_LYRICS_SVG.replace("COLOR_PLACEHOLDER", lyr_col.name()).encode("utf-8"))).render(painter, lyr_rect)
+
+        # Resolve the 3 lyric lines + detect whether song has Indic script for En/Native toggle
+        romanize = bool(getattr(self, "media_lyrics_romanize", True))
+        prev_line, curr_line, next_line = "", "", ""
+        track_has_indic = False
+        cur_idx = None
+        data = getattr(self, "_lyrics_data", None)
+        cur_key = getattr(self, "_lyrics_track_key", "")
+        if getattr(self, "_lyrics_loading", False):
+            curr_line = "Fetching lyrics..."
+        elif isinstance(data, dict) and data.get("found"):
+            if data.get("synced") and data.get("lines"):
+                lines = data["lines"]
+                track_has_indic = any(has_indic_script(item[1]) for item in lines[:8])
+                cur_idx, prev_line, curr_line, next_line = find_lyric_window(
+                    lines, self.media_progress_ms, romanize=romanize
+                )
+            elif data.get("plain_lines"):
+                plain = data["plain_lines"]
+                track_has_indic = any(has_indic_script(ln) for ln in plain[:8])
+                if self.media_duration_ms > 0:
+                    ratio = max(0.0, min(0.999, float(self.media_progress_ms) / float(self.media_duration_ms)))
+                    cur_idx = min(len(plain) - 1, int(ratio * len(plain)))
+                else:
+                    cur_idx = 0
+                prev_line = plain[cur_idx - 1] if cur_idx - 1 >= 0 else ""
+                curr_line = plain[cur_idx]
+                next_line = plain[cur_idx + 1] if cur_idx + 1 < len(plain) else ""
+                if romanize:
+                    prev_line = transliterate_to_roman(prev_line)
+                    curr_line = transliterate_to_roman(curr_line)
+                    next_line = transliterate_to_roman(next_line)
+        else:
+            title_l = (self.media_title or "").strip().lower()
+            if not title_l or title_l in ("no active playback", "not playing", "unknown track"):
+                curr_line = "Play a song for live lyrics"
+            else:
+                curr_line = "No synced lyrics found"
+
+        # Detect lyric index transition and trigger silky-smooth 280ms glide animation
+        if cur_idx is not None:
+            if cur_key != getattr(self, "_lyrics_anim_last_key", ""):
+                self._lyrics_anim_last_key = cur_key
+                self._lyrics_anim_last_idx = cur_idx
+                self._lyrics_out_top_line = ""
+                self._lyrics_slide_progress = 1.0
+                self._lyrics_slide_anim.stop()
+            elif cur_idx != getattr(self, "_lyrics_anim_last_idx", None):
+                old_idx = self._lyrics_anim_last_idx
+                self._lyrics_anim_dir = 1 if (old_idx is None or cur_idx > old_idx) else -1
+                if old_idx is not None and isinstance(data, dict) and data.get("synced") and data.get("lines"):
+                    old_prev = data["lines"][old_idx - 1][1] if old_idx - 1 >= 0 else ""
+                    self._lyrics_out_top_line = transliterate_to_roman(old_prev) if romanize else old_prev
+                else:
+                    self._lyrics_out_top_line = ""
+                self._lyrics_anim_last_idx = cur_idx
+                self._lyrics_slide_anim.stop()
+                self._lyrics_slide_anim.setStartValue(0.0)
+                self._lyrics_slide_anim.setEndValue(1.0)
+                self._lyrics_slide_anim.start()
+
+        # Optional [En / Orig] pill next to top-right Lyrics icon when song uses Telugu/Hindi/Indic script
+        right_top_reserved = 30.0
+        if track_has_indic:
+            pill_w = 28.0
+            pill_h = 14.0
+            pill_x = lyr_x - pill_w - 6.0
+            pill_y = by + 6.5
+            pill_rect = QRectF(pill_x, pill_y, pill_w, pill_h)
+            self.media_script_rect = QRect(int(pill_x - 3), int(pill_y - 3), int(pill_w + 6), int(pill_h + 6))
+            right_top_reserved = 66.0
+
+            pill_hov = getattr(self, "hover_media_script", False)
+            p_bg = QColor(accent_color) if romanize else QColor(255, 255, 255)
+            p_bg.setAlpha(int((70 if pill_hov else 38) * opacity))
+            painter.setBrush(QBrush(p_bg))
+            painter.setPen(QPen(QColor(accent_color if romanize else "#FFFFFF"), 0.8))
+            painter.drawRoundedRect(pill_rect, 4.0, 4.0)
+
+            p_font = self._make_media_text_font("En", font_family, 7.0, QFont.Weight.Bold)
+            painter.setFont(p_font)
+            painter.setPen(QColor(255, 255, 255, int(235 * opacity)))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, "EN" if romanize else "OR")
+        else:
+            self.media_script_rect = QRect()
+
+        text_left = bx + 10.0
+        top_text_w = max(80.0, bw - 14.0 - right_top_reserved)
+        main_text_w = max(80.0, bw - 20.0)
+        center_h = 28.0
+        center_y = by + (bh - center_h) / 2.0
+        top_y = by + 6.0
+        bot_y = center_y + center_h + 1.0
+
+        p = float(getattr(self, "_lyrics_slide_progress", 1.0))
+        slide_dir = float(getattr(self, "_lyrics_anim_dir", 1))
+        # Offset slides each row smoothly from its previous row position into target position
+        dy = (1.0 - p) * 24.0 * slide_dir
+
+        painter.save()
+        painter.setClipRect(QRectF(bx + 2.0, by + 3.0, bw - 4.0, bh - 6.0))
+
+        # Subtle outgoing top ghost line fading out as new line slides up
+        out_top = getattr(self, "_lyrics_out_top_line", "")
+        if out_top and p < 0.98 and slide_dir > 0:
+            fade_out = max(0.0, 1.0 - p * 1.35)
+            if fade_out > 0.01:
+                f_out = self._fit_lyric_font(out_top, font_family, 8.8, 7.4, QFont.Weight.Medium, top_text_w)
+                painter.setFont(f_out)
+                painter.setPen(QColor(255, 255, 255, int(98 * fade_out * opacity)))
+                elided_out = QFontMetrics(f_out).elidedText(out_top, Qt.TextElideMode.ElideRight, int(top_text_w))
+                painter.drawText(QRectF(text_left, top_y - p * 22.0, top_text_w, 20.0), Qt.AlignmentFlag.AlignCenter, elided_out)
+
+        # Top line: previous lyric (smoothly glides up and dims from bright -> subtle)
+        if prev_line:
+            top_alpha = int((230 - 132 * p) * opacity) if p < 0.99 else int(98 * opacity)
+            font_prev = self._fit_lyric_font(prev_line, font_family, 8.8, 7.4, QFont.Weight.Medium, top_text_w)
+            painter.setFont(font_prev)
+            painter.setPen(QColor(255, 255, 255, max(0, min(255, top_alpha))))
+            elided_prev = QFontMetrics(font_prev).elidedText(prev_line, Qt.TextElideMode.ElideRight, int(top_text_w))
+            painter.drawText(QRectF(text_left, top_y + dy, top_text_w, 20.0), Qt.AlignmentFlag.AlignCenter, elided_prev)
+
+        # Center line: active lyric (pure text brightening without box highlight!)
+        if curr_line:
+            curr_alpha = int((135 + 120 * p) * opacity) if p < 0.99 else int(255 * opacity)
+            font_curr = self._fit_lyric_font(curr_line, font_family, 10.8, 8.6, QFont.Weight.Bold, main_text_w - 6.0)
+            painter.setFont(font_curr)
+            painter.setPen(QColor(255, 255, 255, max(0, min(255, curr_alpha))))
+            elided_curr = QFontMetrics(font_curr).elidedText(curr_line, Qt.TextElideMode.ElideRight, int(main_text_w - 4.0))
+            painter.drawText(QRectF(text_left, center_y + dy, main_text_w, center_h), Qt.AlignmentFlag.AlignCenter, elided_curr)
+
+        # Bottom line: next lyric (smoothly fades & slides into view)
+        if next_line:
+            bot_alpha = int(112 * (0.25 + 0.75 * p) * opacity)
+            font_next = self._fit_lyric_font(next_line, font_family, 8.8, 7.4, QFont.Weight.Medium, main_text_w)
+            painter.setFont(font_next)
+            painter.setPen(QColor(255, 255, 255, max(0, min(255, bot_alpha))))
+            elided_next = QFontMetrics(font_next).elidedText(next_line, Qt.TextElideMode.ElideRight, int(main_text_w))
+            painter.drawText(QRectF(text_left, bot_y + dy, main_text_w, 20.0), Qt.AlignmentFlag.AlignCenter, elided_next)
+
+        painter.restore()
 
     def set_ai_thinking_state(self, thinking: bool):
         """Dynamic eye animation when AI is thinking."""
@@ -3330,6 +3726,8 @@ class NotchWidget(QWidget):
 
     def set_ai_listening_state(self, listening: bool):
         self.ai_is_listening = listening
+        if hasattr(self, "voice_command_service") and self.voice_command_service:
+            self.voice_command_service.set_external_mic_busy(bool(listening))
         self.update()
 
     def update_ai_chat_geometry(self):
@@ -3446,9 +3844,487 @@ class NotchWidget(QWidget):
             self.cancel_dictation()
 
     def _restore_dictation_focus(self):
+        if getattr(self, "voice_command_in_notch", False):
+            return
         hwnd = getattr(self.dictation_service, "_target_hwnd", None)
         if hwnd:
             text_inject.focus_hwnd(hwnd)
+
+    # ------------------------------------------------------------------
+    # Voice Commands ("Ticky ..." wake-word & push-to-command)
+    # ------------------------------------------------------------------
+    def toggle_voice_command(self):
+        """Global-hotkey entry (Alt+V): start or cancel voice command listening."""
+        if getattr(self, "voice_command_in_notch", False) or (
+            hasattr(self, "voice_command_service") and self.voice_command_service.is_active_command
+        ):
+            self.cancel_voice_command()
+        else:
+            self.start_voice_command()
+
+    def start_voice_command(self):
+        """Snapshot pre-voice state, show listening HUD, and capture one command."""
+        if not hasattr(self, "voice_command_service"):
+            return
+        if self.voice_command_service.is_active_command:
+            return
+        if hasattr(self, "dictation_service") and self.dictation_service.is_active:
+            self.cancel_dictation()
+        self._capture_voice_restore_snapshot()
+        self.voice_command_service.start_active()
+
+    def cancel_voice_command(self):
+        """Abort push-to-command listening and restore previous notch state."""
+        if hasattr(self, "voice_command_service") and self.voice_command_service.is_active_command:
+            self.voice_command_service.cancel_active()
+        self.voice_command_in_notch = False
+        self.dictation_in_notch = False
+        self.dictation_levels = []
+        self.dictation_partial = ""
+        self.hover_dictation_cancel = False
+        self.dictation_cancel_rect = QRect()
+        self.ai_is_listening = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        if getattr(self, "_voice_restore_snapshot", None) is not None:
+            self._on_voice_auto_return_timeout()
+        else:
+            self.collapse_to_idle(force=True)
+
+    def _on_voice_wake_processing(self, active: bool):
+        self._voice_wake_processing = bool(active)
+        self.update()
+
+    def _on_voice_cmd_state_changed(self, state: str):
+        if state in ("listening", "transcribing"):
+            self._exit_conflicting_modes("dictation")
+            self.unhover_collapse_timer.stop()
+            if hasattr(self, "sub_pill_hover_timer"):
+                self.sub_pill_hover_timer.stop()
+            if hasattr(self, "sub_pill_leave_timer"):
+                self.sub_pill_leave_timer.stop()
+            if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+                self.sub_pill.hide_animated()
+            self.cancel_idle_animations()
+            self.voice_command_in_notch = True
+            self.dictation_in_notch = True
+            self.dictation_partial = "Listening for command..." if state == "listening" else "Processing command..."
+            self.hover_dictation_cancel = False
+            self._is_hovered = True
+            self.ai_is_listening = True
+            if not self.isVisible():
+                self.show()
+            self.wake_to_opaque(duration=180)
+            self.animate_to(220, 36, duration=220)
+            self.update()
+        else:
+            if getattr(self, "voice_command_in_notch", False):
+                self.voice_command_in_notch = False
+                self.dictation_in_notch = False
+                self.dictation_levels = []
+                self.dictation_partial = ""
+                self.hover_dictation_cancel = False
+                self.dictation_cancel_rect = QRect()
+                self.ai_is_listening = False
+                self.setCursor(Qt.CursorShape.ArrowCursor)
+                self.update()
+
+    def _on_voice_cmd_levels(self, levels):
+        if getattr(self, "voice_command_in_notch", False):
+            self.dictation_levels = levels or []
+            self.update()
+
+    def _on_voice_cmd_feedback(self, message: str):
+        # Restore state if a hotkey session ended with unrecognized / empty input
+        if getattr(self, "_voice_restore_snapshot", None) is not None and not getattr(self, "_voice_auto_return_active", False):
+            self._on_voice_auto_return_timeout()
+
+    def _is_cursor_inside_notch_or_subpill(self) -> bool:
+        pos = QCursor.pos()
+        if self.geometry().contains(pos):
+            return True
+        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+            if self.sub_pill.geometry().contains(pos):
+                return True
+        return False
+
+    def _capture_voice_restore_snapshot(self):
+        """Capture whatever state the notch is currently in before a voice action temporarily takes over."""
+        if getattr(self, "_voice_auto_return_active", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
+            # Keep the true original pre-voice snapshot across chained voice commands
+            return
+        if getattr(self, "voice_command_in_notch", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
+            return
+        was_trans = getattr(self, "is_translucent", False) or (getattr(self, "_idle_translucent_opacity", 1.0) < 0.99)
+        self._voice_restore_snapshot = {
+            "visible": self.isVisible(),
+            "translucent": was_trans,
+            "hovered": bool(self._is_hovered),
+            "notch_page": getattr(self, "notch_page", 0),
+            "timer_in_notch": bool(getattr(self, "timer_in_notch", False)),
+            "timer_is_running": bool(getattr(self, "timer_is_running", False)),
+            "media_in_notch": bool(getattr(self, "media_in_notch", False)),
+            "tasks_in_notch": bool(getattr(self, "tasks_in_notch", False)),
+            "notes_in_notch": bool(getattr(self, "notes_in_notch", False)),
+            "reminders_in_notch": bool(getattr(self, "reminders_in_notch", False)),
+            "calendar_in_notch": bool(getattr(self, "calendar_in_notch", False)),
+            "bucket_in_notch": bool(getattr(self, "bucket_in_notch", False)),
+            "ai_chat_in_notch": bool(getattr(self, "ai_chat_in_notch", False)),
+        }
+
+    def _arm_voice_auto_return(self, duration_ms: int = 4200):
+        """Auto-return to the pre-voice snapshot after duration_ms unless cursor is hovered."""
+        for t_attr in (
+            "unhover_collapse_timer",
+            "sub_pill_hover_timer",
+            "sub_pill_leave_timer",
+            "weather_collapse_timer",
+            "hardware_collapse_timer",
+            "calendar_collapse_timer",
+            "bucket_collapse_timer",
+            "empty_notes_restore_timer",
+            "empty_reminders_restore_timer",
+            "time_peek_restore_timer",
+        ):
+            tmr = getattr(self, t_attr, None)
+            if tmr is not None:
+                tmr.stop()
+
+        if self._is_cursor_inside_notch_or_subpill():
+            # Cursor is already hovering: stay open under normal hover control!
+            self._cancel_voice_auto_return()
+            return
+
+        # Keep an unhovered voice view crisp without spawning the extra sub-pill toolbar underneath
+        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+            self.sub_pill.hide()
+
+        self._voice_auto_return_active = True
+        self._voice_auto_return_timer.start(duration_ms)
+
+    def _cancel_voice_auto_return(self):
+        """User hovered or interacted with the voice-opened notch: hand off to normal hover control."""
+        self._voice_auto_return_active = False
+        if hasattr(self, "_voice_auto_return_timer"):
+            self._voice_auto_return_timer.stop()
+        self._voice_restore_snapshot = None
+
+    def _on_voice_auto_return_timeout(self):
+        """Restore whatever state the notch was in before the voice command triggered."""
+        if not getattr(self, "_voice_auto_return_active", False) and getattr(self, "_voice_restore_snapshot", None) is None:
+            return
+        if self._is_cursor_inside_notch_or_subpill():
+            self._cancel_voice_auto_return()
+            return
+
+        snap = self._voice_restore_snapshot
+        self._voice_auto_return_active = False
+        self._voice_restore_snapshot = None
+
+        # Clear temporary time peek without disturbing active timer clock
+        if self.time_peek_active:
+            self.time_peek_active = False
+            self.time_peek_val = 0.0
+            self.target_eyes_scroll_y = 0.0
+            self.eyes_scroll_y = 0.0
+
+        if not snap:
+            self.collapse_to_idle(force=True)
+            return
+
+        was_visible = snap.get("visible", True)
+        was_translucent = snap.get("translucent", False)
+        was_media = snap.get("media_in_notch", False)
+        was_timer = snap.get("timer_in_notch", False)
+        was_timer_running = snap.get("timer_is_running", False)
+        was_page = snap.get("notch_page", 0)
+
+        if was_timer_running or self.timer_is_running:
+            self.timer_in_notch = True
+        else:
+            self.timer_in_notch = was_timer
+
+        if was_media:
+            self.show_media_in_notch()
+            return
+        if self.timer_in_notch or self.timer_is_running:
+            self._exit_conflicting_modes("timer")
+            self._is_hovered = False
+            self.update_notch_timer_geometry()
+            self.update()
+            return
+        if snap.get("ai_chat_in_notch"):
+            self.show_ai_chat_in_notch()
+            return
+        if snap.get("tasks_in_notch"):
+            self.show_tasks_in_notch()
+            return
+        if snap.get("notes_in_notch"):
+            self.show_notes_in_notch()
+            return
+        if snap.get("reminders_in_notch"):
+            self.show_reminders_in_notch()
+            return
+        if snap.get("calendar_in_notch"):
+            self.show_calendar_in_notch()
+            return
+        if snap.get("bucket_in_notch"):
+            self.show_bucket_in_notch()
+            return
+        if was_page == 1:
+            self.show_weather_in_notch()
+            return
+        if was_page == 2:
+            self.show_hardware_in_notch()
+            return
+        if snap.get("hovered") and self._is_cursor_inside_notch_or_subpill():
+            self._is_hovered = True
+            self.set_notch_page(0)
+            return
+
+        # Otherwise, cleanly restore idle ground stage (and translucency / hidden if prior state had it)
+        self.collapse_to_idle(force=True)
+        if was_translucent and was_visible:
+            self.fade_to_translucent(duration=900)
+        if not was_visible:
+            QTimer.singleShot(320, self.hide)
+
+    def start_voice_time_peek(self, duration_ms: int = 3800):
+        """Show the idle-style scrolling time & date peek from any state, then return to previous state."""
+        self._capture_voice_restore_snapshot()
+        self.cancel_idle_animations()
+        self.unhover_collapse_timer.stop()
+        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+            self.sub_pill.hide()
+
+        # Temporarily clear stage overlays visually (snapshot holds real state to restore)
+        for attr in ("weather_widget", "hardware_widget", "dashboard_widget", "reminder_widget",
+                     "calendar_widget", "bucket_widget", "ai_chat_widget", "app_search_widget"):
+            w = getattr(self, attr, None)
+            if w and w.isVisible():
+                w.hide()
+        for flag in ("tasks_in_notch", "notes_in_notch", "reminders_in_notch", "calendar_in_notch",
+                     "bucket_in_notch", "ai_chat_in_notch", "app_search_in_notch", "media_in_notch",
+                     "add_expanded", "empty_notes_showing", "empty_reminders_showing", "is_creating_task",
+                     "is_creating_note", "is_creating_reminder", "voice_command_in_notch", "dictation_in_notch"):
+            if hasattr(self, flag):
+                setattr(self, flag, False)
+        self.notch_page = 0
+        self._is_hovered = False
+
+        if not self.isVisible():
+            self.show()
+        self.wake_to_opaque(duration=220)
+        self.time_peek_active = True
+        self.target_eyes_scroll_y = 32.0
+        peek_w = self.calc_time_peek_width()
+        self.animate_to(peek_w, 36, duration=280, easing=QEasingCurve.Type.OutQuad)
+        self.update()
+        self._arm_voice_auto_return(duration_ms)
+
+    def execute_voice_command(self, cmd):
+        """Execute a parsed VoiceCommand using Ticky's existing UI/UX components."""
+        if cmd is None:
+            return
+        action = getattr(cmd, "action", "")
+        params = getattr(cmd, "params", {}) or {}
+
+        self._capture_voice_restore_snapshot()
+        if not self.isVisible():
+            self.show()
+        self.wake_to_opaque(duration=200)
+        self.ensure_stays_on_top()
+
+        if action == "time_peek":
+            self.start_voice_time_peek(3800)
+            return
+
+        if action == "show_tasks":
+            self.show_tasks_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "create_task":
+            self._cancel_voice_auto_return()
+            self.start_notch_task_creation()
+            return
+
+        if action == "add_task":
+            title = (params.get("title") or "").strip()
+            if title:
+                if self.main_window and hasattr(self.main_window, "tasks"):
+                    if title not in self.main_window.tasks:
+                        self.main_window.tasks.insert(0, title)
+                        config.save_tasks(self.main_window.tasks)
+                        self.main_window.update_tasks_view()
+                else:
+                    tasks = config.load_tasks()
+                    if title not in tasks:
+                        tasks.insert(0, title)
+                        config.save_tasks(tasks)
+                self.current_random_task = title
+            self.show_tasks_in_notch()
+            self._arm_voice_auto_return(4200)
+            return
+
+        if action == "set_reminder":
+            import datetime
+            import uuid
+            reminder_data = {
+                "id": str(uuid.uuid4())[:8],
+                "title": params.get("title") or "Alarm",
+                "hour": int(params.get("hour", 0)),
+                "minute": int(params.get("minute", 0)),
+                "date": params.get("date") or datetime.date.today().strftime("%Y-%m-%d"),
+                "date_display": params.get("date_display") or "Today",
+                "completed": False,
+                "created_at": datetime.datetime.now().timestamp(),
+            }
+            reminders = config.load_reminders()
+            reminders.insert(0, reminder_data)
+            config.save_reminders(reminders)
+            self.show_reminders_in_notch()
+            self._arm_voice_auto_return(4200)
+            return
+
+        if action == "show_reminders":
+            self.show_reminders_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "create_reminder":
+            self._cancel_voice_auto_return()
+            self.start_notch_reminder_creation()
+            return
+
+        if action == "show_notes":
+            self.show_notes_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "add_note":
+            note_text = (params.get("text") or "").strip()
+            if note_text:
+                if self.main_window and hasattr(self.main_window, "notes"):
+                    self.main_window.notes.insert(0, note_text)
+                    config.save_notes(self.main_window.notes)
+                else:
+                    notes = config.load_notes()
+                    notes.insert(0, note_text)
+                    config.save_notes(notes)
+            self.show_notes_in_notch()
+            self._arm_voice_auto_return(4200)
+            return
+
+        if action == "create_note":
+            self._cancel_voice_auto_return()
+            self.start_notch_note_creation()
+            return
+
+        if action == "show_weather":
+            self.show_weather_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "show_hardware":
+            self.show_hardware_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "show_calendar":
+            self.show_calendar_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "show_bucket":
+            self.show_bucket_in_notch(dragging=False)
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "show_dashboard":
+            self._exit_conflicting_modes("idle")
+            self._is_hovered = True
+            self.set_notch_page(0)
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "show_media":
+            self.show_media_in_notch()
+            self._arm_voice_auto_return(4500)
+            return
+
+        if action == "media_play_pause":
+            self.notch_media_play_pause()
+            if not getattr(self, "media_in_notch", False):
+                self.show_media_in_notch()
+                self._arm_voice_auto_return(3200)
+            else:
+                self._cancel_voice_auto_return()
+            return
+
+        if action == "media_next":
+            self.notch_media_next()
+            if not getattr(self, "media_in_notch", False):
+                self.show_media_in_notch()
+                self._arm_voice_auto_return(3200)
+            return
+
+        if action == "media_prev":
+            self.notch_media_prev()
+            if not getattr(self, "media_in_notch", False):
+                self.show_media_in_notch()
+                self._arm_voice_auto_return(3200)
+            return
+
+        if action == "open_timer":
+            self.toggle_notch_timer_standalone()
+            if not self.timer_is_running:
+                self._arm_voice_auto_return(4500)
+            else:
+                self._cancel_voice_auto_return()
+            return
+
+        if action == "start_timer":
+            self._cancel_voice_auto_return()
+            if not getattr(self, "timer_in_notch", False):
+                self.toggle_notch_timer_standalone()
+            if not self.timer_is_running:
+                self.toggle_notch_timer_playback()
+            return
+
+        if action == "pause_timer":
+            if getattr(self, "timer_in_notch", False) and self.timer_is_running:
+                self.toggle_notch_timer_playback()
+            self._arm_voice_auto_return(3500)
+            return
+
+        if action == "show_ai_chat":
+            self._cancel_voice_auto_return()
+            self.show_ai_chat_in_notch()
+            return
+
+        if action == "ask_ai":
+            self._cancel_voice_auto_return()
+            self.show_ai_chat_in_notch()
+            query = (params.get("query") or "").strip()
+            if query and hasattr(self, "ai_chat_widget") and self.ai_chat_widget:
+                self.ai_chat_widget.input_field.setText(query)
+                if hasattr(self.ai_chat_widget, "send_message"):
+                    QTimer.singleShot(120, self.ai_chat_widget.send_message)
+            return
+
+        if action == "app_search":
+            self._cancel_voice_auto_return()
+            if not getattr(self, "app_search_in_notch", False):
+                self.open_app_search()
+            query = (params.get("query") or "").strip()
+            if query and hasattr(self, "app_search_widget") and self.app_search_widget and hasattr(self.app_search_widget, "search_input"):
+                self.app_search_widget.search_input.setText(query)
+            return
+
+        if action == "collapse":
+            self._cancel_voice_auto_return()
+            self.collapse_to_idle(force=True)
+            return
 
     def _on_dictation_state_changed(self, state: str):
         if state in (DictationState.LISTENING.value, DictationState.TRANSCRIBING.value, DictationState.STARTING.value):
@@ -4163,6 +5039,8 @@ class NotchWidget(QWidget):
             return
         if self.timer_is_running:
             return
+        if force and getattr(self, "_voice_auto_return_active", False):
+            self._cancel_voice_auto_return()
         self.notch_page = 0
         self.page_dot_rects = []
         if hasattr(self, "weather_widget") and self.weather_widget:
@@ -4775,6 +5653,15 @@ class NotchWidget(QWidget):
         super().wheelEvent(event)
 
     def enterEvent(self, event):
+        if getattr(self, "_voice_auto_return_active", False):
+            # User hovered over the voice-triggered notch: keep it open until they unhover!
+            was_time_peek = self.time_peek_active
+            self._cancel_voice_auto_return()
+            if was_time_peek:
+                self.time_peek_active = False
+                self.time_peek_val = 0.0
+                self.target_eyes_scroll_y = 0.0
+                self.eyes_scroll_y = 0.0
         self._is_hovered = True
         self.last_notch_interaction_time = time.time()
         self._was_translucent_before_peek = False
@@ -4915,6 +5802,9 @@ class NotchWidget(QWidget):
             self.hover_media_play = False
             self.hover_media_prev = False
             self.hover_media_next = False
+            self.hover_media_lyrics = False
+            self.hover_media_art = False
+            self.hover_media_script = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             self.update()
             if event:
@@ -5329,6 +6219,13 @@ class NotchWidget(QWidget):
     def closeEvent(self, event):
         if hasattr(self, "anim") and self.anim:
             self.anim.stop()
+        if hasattr(self, "voice_command_service") and self.voice_command_service:
+            self.voice_command_service.shutdown()
+        if hasattr(self, "lyrics_service") and self.lyrics_service:
+            self.lyrics_service.shutdown()
+        if hasattr(self, "dictation_service") and hasattr(self.dictation_service, "worker"):
+            self.dictation_service.worker.stop()
+            self.dictation_service.worker.wait(500)
         if hasattr(self, "hardware_widget") and self.hardware_widget:
             self.hardware_widget.hide()
         if hasattr(self, "sub_pill") and self.sub_pill:
@@ -5569,10 +6466,13 @@ class NotchWidget(QWidget):
             if getattr(self, "bucket_in_notch", False):
                 return
 
-            # Voice dictation cancel (×) - always interactive regardless of notch height
+            # Voice dictation or voice command cancel (×) - always interactive regardless of notch height
             if getattr(self, "dictation_in_notch", False):
                 if hasattr(self, "dictation_cancel_rect") and self.dictation_cancel_rect.contains(pos):
-                    self.cancel_dictation()
+                    if getattr(self, "voice_command_in_notch", False):
+                        self.cancel_voice_command()
+                    else:
+                        self.cancel_dictation()
                     return
                 return
 
@@ -5605,6 +6505,13 @@ class NotchWidget(QWidget):
                 if getattr(self, "media_in_notch", False):
                     # Beside a timer row only the player block itself is claimed by media
                     if (not self.timer_in_notch) or (hasattr(self, "media_block_rect") and self.media_block_rect.contains(pos)):
+                        if hasattr(self, "media_script_rect") and self.media_script_rect.contains(pos):
+                            self.media_lyrics_romanize = not getattr(self, "media_lyrics_romanize", True)
+                            self.update()
+                            return
+                        if hasattr(self, "media_lyrics_rect") and self.media_lyrics_rect.contains(pos):
+                            self.toggle_media_lyrics()
+                            return
                         if hasattr(self, "media_play_rect") and self.media_play_rect.contains(pos):
                             self.notch_media_play_pause()
                             return
@@ -5878,8 +6785,12 @@ class NotchWidget(QWidget):
         else:
             notch_border.setAlpha(max(45, notch_border.alpha()))
 
+        if getattr(self, "_voice_wake_processing", False) or getattr(self, "voice_command_in_notch", False):
+            notch_border = QColor(theme.ACCENT_COLOR)
+            notch_border.setAlpha(210)
+
         painter.setBrush(QBrush(notch_bg))
-        painter.setPen(QPen(notch_border, 1.0))
+        painter.setPen(QPen(notch_border, 1.2 if getattr(self, "_voice_wake_processing", False) else 1.0))
         painter.drawPath(path)
 
         # Clip all internal drawing cleanly inside the notch path for pristine edges
@@ -5914,6 +6825,9 @@ class NotchWidget(QWidget):
         is_page_weather_or_hardware = getattr(self, "notch_page", 0) in (1, 2)
         if getattr(self, "dictation_in_notch", False):
             eyes_opacity = 0.0
+            time_opacity = 0.0
+        elif getattr(self, "time_peek_active", False):
+            eyes_opacity = 1.0
             time_opacity = 0.0
         elif getattr(self, "ai_chat_in_notch", False):
             eyes_opacity = 1.0
@@ -6131,7 +7045,7 @@ class NotchWidget(QWidget):
             self.draw_expanded_header(painter, w, h, time_opacity, accent_color)
 
         # 3. Render Media Player Controls once expanded (beside the timer row when both are open)
-        if getattr(self, "media_in_notch", False):
+        if getattr(self, "media_in_notch", False) and not getattr(self, "time_peek_active", False):
             left_x = self._media_row_left_x if (media_shares_row and self._media_row_left_x > 0) else None
             if left_x is None:
                 self._media_row_left_x = 0.0
