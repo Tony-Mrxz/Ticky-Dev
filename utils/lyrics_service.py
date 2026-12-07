@@ -379,7 +379,7 @@ def fetch_lyrics_sync(
     dur_sec = max(0, int(round(duration_ms / 1000.0))) if duration_ms and duration_ms > 0 else 0
     clean_album = "" if (album or "").strip().lower() in ("youtube", "youtube music", "chrome", "edge", "browser") else (album or "").strip()
 
-    headers = {"User-Agent": "TickyDesktopCompanion/1.3.6 (https://github.com/Tony-Mrxz/Ticky-Dev)"}
+    headers = {"User-Agent": "TickyDesktopCompanion/1.3.7 (https://github.com/Tony-Mrxz/Ticky-Dev)"}
 
     # 1. LRCLIB exact match (/api/get)
     get_candidates = [

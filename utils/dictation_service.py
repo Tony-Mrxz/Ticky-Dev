@@ -158,7 +158,18 @@ class WhisperWorkerThread(QThread):
                     if initial_prompt:
                         kwargs["initial_prompt"] = initial_prompt
 
-                segments, _ = self._model.transcribe(audio_data, **kwargs)
+                try:
+                    segments, _ = self._model.transcribe(audio_data, **kwargs)
+                    segments = list(segments)
+                except Exception as vad_exc:
+                    if kwargs.get("vad_filter") and "silero_vad" in str(vad_exc).lower():
+                        _dbg(f"vad-fallback session={session_id} err={vad_exc!r}")
+                        kwargs["vad_filter"] = False
+                        kwargs.pop("vad_parameters", None)
+                        segments, _ = self._model.transcribe(audio_data, **kwargs)
+                        segments = list(segments)
+                    else:
+                        raise
                 kept = []
                 for s in segments:
                     if kind == "command":

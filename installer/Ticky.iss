@@ -9,7 +9,7 @@
 
 #define MyAppName "Ticky"
 #ifndef AppVersion
-  #define AppVersion "1.3.6"
+  #define AppVersion "1.3.7"
 #endif
 #ifndef BundleDir
   #define BundleDir "..\dist\Ticky"

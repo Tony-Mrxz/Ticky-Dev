@@ -48,10 +48,10 @@ winrt_hiddenimports = [
 
 from PyInstaller.utils.hooks import collect_dynamic_libs, collect_data_files, collect_submodules
 
-# faster-whisper runs on ctranslate2, whose native DLLs (and OpenMP runtime) are
-# loaded at import time from inside the package directory.
+# faster-whisper runs on ctranslate2, whose native DLLs (and OpenMP runtime) and
+# Silero VAD ONNX assets live inside the package directories.
 native_binaries = collect_dynamic_libs('ctranslate2') + collect_dynamic_libs('faster_whisper')
-native_data = collect_data_files('ctranslate2')
+native_data = collect_data_files('ctranslate2') + collect_data_files('faster_whisper')
 
 # Assets are read relative to the bundle root at runtime (utils/icon.py,
 # ui/onboarding_window.py), so they must land next to the entry point.

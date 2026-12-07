@@ -124,7 +124,7 @@ if (-not (Test-Path -LiteralPath $exe)) { throw "Expected $exe after the build" 
 if (-not (Test-Path -LiteralPath (Join-Path $bundle "_internal"))) {
     throw "dist\Ticky has no _internal folder - that is not the onedir bundle the installer expects. Delete dist\ and rebuild."
 }
-foreach ($required in @("_internal\base_library.zip", "_internal\PySide6")) {
+foreach ($required in @("_internal\base_library.zip", "_internal\PySide6", "_internal\faster_whisper\assets\silero_vad_v6.onnx")) {
     if (-not (Test-Path -LiteralPath (Join-Path $bundle $required))) {
         throw "Bundle is missing $required - the spec file needs attention."
     }
