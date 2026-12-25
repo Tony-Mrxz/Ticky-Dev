@@ -1668,6 +1668,12 @@ class MainWindow(QWidget):
             if user32.RegisterHotKey(hwnd, 5, v_mods, v_vk):
                 self.registered_hotkeys[5] = "voice_command"
 
+        # 6. Gaming Mode Toggle Shortcut
+        g_mods, g_vk = parse_shortcut_string(self.shortcuts.get("gaming_mode", "Alt+G"))
+        if g_vk:
+            if user32.RegisterHotKey(hwnd, 6, g_mods, g_vk):
+                self.registered_hotkeys[6] = "gaming_mode"
+
     def unregister_global_hotkeys(self):
         import sys
         if sys.platform != 'win32':
@@ -1681,6 +1687,18 @@ class MainWindow(QWidget):
             self.registered_hotkeys = {}
 
     def handle_global_hotkey(self, action):
+        # Windows can deliver repeated WM_HOTKEY messages while a key is held. A light
+        # per-action debounce stops a single press from toggling voice modes repeatedly.
+        import time
+        now = time.monotonic()
+        last_by_action = getattr(self, "_hotkey_last_fired", None)
+        if last_by_action is None:
+            last_by_action = {}
+            self._hotkey_last_fired = last_by_action
+        if now - last_by_action.get(action, 0.0) < 0.25:
+            return
+        last_by_action[action] = now
+
         if action == "toggle_window":
             self.toggle_notch_visibility()
         elif action == "new_task":
@@ -1696,6 +1714,15 @@ class MainWindow(QWidget):
             self._toggle_app_search()
         elif action == "voice_command":
             self._toggle_voice_command()
+        elif action == "gaming_mode":
+            self._toggle_gaming_mode()
+
+    def _toggle_gaming_mode(self):
+        """Toggle Gaming Mode directly from hotkey or tray without activating main window."""
+        from widgets.notch_widget import NotchWidget
+        if not self.notch_widget:
+            self.notch_widget = NotchWidget(self)
+        self.notch_widget.set_gaming_mode()
 
     def _toggle_voice_command(self):
         """Ensure the Notch HUD exists, then toggle push-to-command voice listening."""

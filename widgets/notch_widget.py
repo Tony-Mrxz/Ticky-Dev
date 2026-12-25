@@ -8,13 +8,14 @@ When hovered: As the notch smoothly expands, the eyes fade out, and once expande
 the current time is displayed. When unhovered, reverses smoothly back to eyes.
 """
 
+import os
 import sys
 import time
 import random
 import math
 from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, QPropertyAnimation, QEasingCurve, QTimer, QDateTime, QByteArray, Property, Signal, QUrl, QEvent
 from PySide6.QtWidgets import QWidget, QApplication, QMenu, QLineEdit, QTextEdit
-from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QCursor, QFontMetrics, QTextCursor, QPixmap
+from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QPainterPath, QCursor, QFontMetrics, QFontMetricsF, QTextCursor, QPixmap, QFontDatabase, QLinearGradient
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 
@@ -57,6 +58,16 @@ from widgets.notch_dashboard import (
 )
 from utils.dictation_service import DictationService, DictationState
 from utils.voice_command_service import VoiceCommandService
+from utils.device_monitor import DeviceNotificationMonitor
+from utils.game_mode import GameModeMonitor, set_click_through
+from utils.ticky_drop_service import TickyDropService
+from widgets.notch_drop import (
+    NotchDropWidget,
+    DROP_NOTCH_WIDTH,
+    DROP_NOTCH_HEIGHT,
+    DROP_PADDING_X,
+    DROP_PADDING_Y,
+)
 from utils import text_inject
 from utils import bucket_service
 from widgets.notch_bucket import (
@@ -94,6 +105,18 @@ MEDIA_LYRICS_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height=
 
 BUCKET_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
 <path d="M20 3H4c-1.1 0-2 .9-2 2v3c0 1.1.9 2 2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2m-2 17H6V10h12zm1-12H4V5h16v3z"></path><path d="M9 12h6v2H9z"></path>
+</svg>"""
+
+SCREEN_CAPTURE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
+<path d="M5 5h4V3H5c-1.1 0-2 .9-2 2v4h2z"></path><path d="M19 3h-4v2h4v4h2V5c0-1.1-.9-2-2-2"></path><path d="M19 19h-4v2h4c1.1 0 2-.9 2-2v-4h-2z"></path><path d="M5 21h4v-2H5v-4H3v4c0 1.1.9 2 2 2"></path><path d="M17 12c0-2.76-2.24-5-5-5s-5 2.24-5 5 2.24 5 5 5 5-2.24 5-5m-5 3c-1.65 0-3-1.35-3-3s1.35-3 3-3 3 1.35 3 3-1.35 3-3 3"></path>
+</svg>"""
+
+GAME_MODE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
+<path d="M15 12.5a1 1 0 1 0 0 2 1 1 0 1 0 0-2z"></path><path d="M17 9.5a1 1 0 1 0 0 2 1 1 0 1 0 0-2z"></path><path d="M10 9H8v2H6v2h2v2h2v-2h2v-2h-2z"></path><path d="M15 5H9c-3.86 0-7 3.14-7 7s3.14 7 7 7h6c3.86 0 7-3.14 7-7s-3.14-7-7-7Zm0 12H9c-2.76 0-5-2.24-5-5s2.24-5 5-5h6c2.76 0 5 2.24 5 5s-2.24 5-5 5Z"></path>
+</svg>"""
+
+TICKY_DROP_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
+<path d="M18.5 10.13C18.44 6.74 15.66 4 12.25 4 9.22 4 6.68 6.17 6.13 9.08A5.005 5.005 0 0 0 2 14c0 2.76 2.24 5 5 5v-2c-1.65 0-3-1.35-3-3s1.31-2.97 2.94-3h1.04l.05-.95C8.14 7.78 9.99 6 12.26 6s4.25 1.91 4.25 4.25c0 .19-.03.37-.07.61l-.17 1.17 1.18-.02h.11c1.35.02 2.44 1.13 2.44 2.49S18.88 17 17.5 17H17v2h.5c2.48 0 4.5-2.02 4.5-4.5 0-2.12-1.47-3.9-3.5-4.37"></path><path d="M13 19v-4h2.38c.43 0 .66-.51.37-.83L12 10l-3.75 4.17c-.29.32-.06.83.37.83H11v4z"></path>
 </svg>"""
 
 TICK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
@@ -201,6 +224,7 @@ class NotchWidget(QWidget):
     """
 
     update_now_requested = Signal()
+    gaming_mode_changed = Signal(bool)
 
     def __init__(self, main_window=None):
         super().__init__()
@@ -251,12 +275,19 @@ class NotchWidget(QWidget):
         self.hover_play = False
         self.hover_time_box = False
         self.hover_bucket_btn = False
+        self.hover_game_btn = False
+        self.hover_capture_btn = False
+        self.hover_drop_btn = False
         self.is_active_focus = False
         self.task_completed_anim = False
 
         self.time_box_rect = QRect()
         self.add_btn_rect = QRect()
         self.bucket_btn_rect = QRect()
+        self.game_btn_rect = QRect()
+        self.capture_btn_rect = QRect()
+        self.drop_btn_rect = QRect()
+        self._capture_overlay = None
         self.task_card_rect = QRect()
         self.task_cb_rect = QRect()
         self.task_play_rect = QRect()
@@ -285,6 +316,7 @@ class NotchWidget(QWidget):
 
         # Mini AI chat in notch
         self.ai_chat_in_notch = False
+        self.voice_answer_in_notch = False
         self.ai_is_thinking = False
         self.ai_is_listening = False
         self.notch_ai_close_rect = QRect()
@@ -389,6 +421,38 @@ class NotchWidget(QWidget):
         self.voice_command_service.levels_updated.connect(self._on_voice_cmd_levels)
         self.voice_command_service.wake_processing.connect(self._on_voice_wake_processing)
         self.voice_command_service.feedback_message.connect(self._on_voice_cmd_feedback)
+
+        # Bluetooth & Charger notification toasts
+        self.status_toast_active = False
+        self.status_toast_data = None
+        self.status_toast_val = 0.0
+        self._status_toast_snapshot = None
+        self.status_toast_restore_timer = QTimer(self)
+        self.status_toast_restore_timer.setSingleShot(True)
+        self.status_toast_restore_timer.timeout.connect(self.end_status_toast)
+
+        self.device_monitor = DeviceNotificationMonitor(poll_interval_s=1.2, parent=self)
+        self.device_monitor.bluetooth_connected.connect(self._on_bluetooth_connected)
+        self.device_monitor.bluetooth_updated.connect(self._on_bluetooth_battery_updated)
+        self.device_monitor.charger_connected.connect(self._on_charger_connected)
+        if sys.platform == "win32":
+            QTimer.singleShot(1600, self.device_monitor.start)
+
+        # Idle typing echo preference & Gaming Mode state
+        self.idle_typing_echo_enabled = config.load_idle_typing_echo_enabled(True)
+        self.gaming_mode_manual = config.load_gaming_mode_enabled(False)
+        self.gaming_mode_auto_active = False
+        self.gaming_mode_active = False
+        self._pre_game_snapshot = None
+        self._gaming_hud_worker = None
+        self.gaming_hud_stats = {"cpu": "--", "gpu": "--", "ram": "--"}
+
+        self.game_mode_monitor = GameModeMonitor(poll_interval_s=1.5, parent=self)
+        self.game_mode_monitor.fullscreen_changed.connect(self._on_fullscreen_game_changed)
+        if sys.platform == "win32":
+            QTimer.singleShot(2200, self.game_mode_monitor.start)
+        if self.gaming_mode_manual:
+            QTimer.singleShot(700, self.refresh_gaming_mode_state)
 
         self.add_expand_anim = QPropertyAnimation(self, b"add_expand_progress", self)
         self.add_expand_anim.setDuration(220)
@@ -501,6 +565,10 @@ class NotchWidget(QWidget):
         self.ai_chat_widget = NotchMiniAIChat(self, parent=self)
         self.ai_chat_widget.hide()
 
+        # Compact voice-answer widget: spoken query + Ticky reply, no eyes/mode header
+        self.voice_answer_widget = NotchMiniAIChat(self, parent=self, compact_voice=True)
+        self.voice_answer_widget.hide()
+
         # Reminders widget embedded in notch
         self.reminders_in_notch = False
         self.is_creating_reminder = False
@@ -587,11 +655,19 @@ class NotchWidget(QWidget):
         self.bucket_widget = NotchBucketWidget(self, parent=self)
         self.bucket_widget.hide()
         self.bucket_widget.item_activated.connect(self._open_bucket_item)
+        self.bucket_widget.ticky_drop_requested.connect(lambda: self.show_ticky_drop_in_notch(import_bucket=True))
         self.bucket_collapse_timer = QTimer(self)
         self.bucket_collapse_timer.setSingleShot(True)
         self.bucket_collapse_timer.setInterval(BUCKET_UNHOVER_TIMEOUT_MS)
         self.bucket_collapse_timer.timeout.connect(self._on_bucket_unhover_timeout)
         self.setAcceptDrops(True)
+
+        # Ticky Drop stage: zero-app LAN file & text transfer
+        self.ticky_drop_in_notch = False
+        self.ticky_drop_service = TickyDropService(parent=self)
+        self.ticky_drop_widget = NotchDropWidget(self, self.ticky_drop_service, parent=self)
+        self.ticky_drop_widget.hide()
+        self.ticky_drop_widget.close_requested.connect(self.collapse_ticky_drop)
 
         # Reminder due alert HUD state
         self.active_reminder_alert = None
@@ -690,8 +766,21 @@ class NotchWidget(QWidget):
         self.target_eyes_offset_x = 0.0  # Horizontal shift for task peek
         self.eyes_offset_x = 0.0
 
-        self.target_eyes_scroll_y = 0.0  # Vertical scroll for time peek
-        self.eyes_scroll_y = 0.0
+        startup_hello_on = config.load_startup_hello_enabled(True)
+        self.target_eyes_scroll_y = 38.0 if startup_hello_on else 0.0  # Start tucked away until startup Hello finishes
+        self.eyes_scroll_y = 38.0 if startup_hello_on else 0.0
+
+        # Startup Greeting Peek ("Hello" in Freehand font with slow reveal)
+        self.hello_peek_active = startup_hello_on
+        self.hello_startup_played = not startup_hello_on
+        self.hello_start_ts = 0.0
+        self.hello_opacity = 0.0
+        self.hello_reveal = 0.0
+        self.hello_y_offset = 5.0
+        self._hello_font_family = None
+        self.hello_peek_restore_timer = QTimer(self)
+        self.hello_peek_restore_timer.setSingleShot(True)
+        self.hello_peek_restore_timer.timeout.connect(self.end_startup_hello)
 
         # Mode 1: Random Time & Date display peek
         self.time_peek_active = False
@@ -756,13 +845,13 @@ class NotchWidget(QWidget):
         """True if notch is collapsed in State 1 idle ground state (not hovered, no peek, no modal mode)."""
         if self._is_hovered:
             return False
-        if getattr(self, "time_peek_active", False) or getattr(self, "task_peek_active", False) or getattr(self, "task_collapsing", False):
+        if getattr(self, "hello_peek_active", False) or getattr(self, "status_toast_active", False) or getattr(self, "time_peek_active", False) or getattr(self, "task_peek_active", False) or getattr(self, "task_collapsing", False):
             return False
         if getattr(self, "is_creating_task", False) or getattr(self, "is_creating_note", False) or getattr(self, "notes_in_notch", False) or getattr(self, "tasks_in_notch", False):
             return False
         if getattr(self, "timer_in_notch", False) or getattr(self, "timer_is_running", False) or getattr(self, "media_in_notch", False) or getattr(self, "ai_chat_in_notch", False):
             return False
-        if getattr(self, "dictation_in_notch", False) or getattr(self, "app_search_in_notch", False) or getattr(self, "calendar_in_notch", False) or getattr(self, "bucket_in_notch", False):
+        if getattr(self, "dictation_in_notch", False) or getattr(self, "app_search_in_notch", False) or getattr(self, "calendar_in_notch", False) or getattr(self, "bucket_in_notch", False) or getattr(self, "ticky_drop_in_notch", False):
             return False
         if getattr(self, "weather_in_notch", False) or getattr(self, "hardware_in_notch", False) or getattr(self, "reminders_in_notch", False):
             return False
@@ -832,6 +921,11 @@ class NotchWidget(QWidget):
     def wake_to_opaque(self, duration=220):
         """Smoothly transitions notch back to 100% full opacity."""
         self.is_translucent = False
+        if hasattr(self, "eye_timer") and not getattr(self, "gaming_mode_active", False):
+            if self.eye_timer.interval() != 16:
+                self.eye_timer.setInterval(16)
+            if not self.eye_timer.isActive():
+                self.eye_timer.start()
         if hasattr(self, "translucent_anim") and self.translucent_anim.state() == QPropertyAnimation.State.Running:
             self.translucent_anim.stop()
         if self._idle_translucent_opacity >= 0.999:
@@ -953,6 +1047,9 @@ class NotchWidget(QWidget):
         if sys.platform == "win32":
             from utils.window_capture import set_window_capture_exclusion
             set_window_capture_exclusion(int(self.winId()), config.load_hide_while_streaming())
+        if not getattr(self, "hello_startup_played", False) and not getattr(self, "gaming_mode_active", False):
+            self.hello_startup_played = True
+            self.start_startup_hello(from_startup=True)
 
     def get_notch_top_offset(self) -> int:
         """Returns vertical offset from screen top (0 for Top Notch, default 14px for Dynamic Island)."""
@@ -1036,6 +1133,8 @@ class NotchWidget(QWidget):
         return None
 
     def update_eye_tracking(self):
+        if getattr(self, "gaming_mode_active", False):
+            return
         current_pos = QCursor.pos()
         now = time.time()
 
@@ -1062,11 +1161,14 @@ class NotchWidget(QWidget):
                     or getattr(self, "hardware_in_notch", False)
                     or getattr(self, "calendar_in_notch", False)
                     or getattr(self, "bucket_in_notch", False)
+                    or getattr(self, "ticky_drop_in_notch", False)
                     or getattr(self, "empty_notes_showing", False)
                     or getattr(self, "timer_is_running", False)
                     or getattr(self, "add_expanded", False)
                     or getattr(self, "task_peek_active", False)
                     or getattr(self, "time_peek_active", False)
+                    or getattr(self, "hello_peek_active", False)
+                    or getattr(self, "status_toast_active", False)
                     or getattr(self, "task_collapsing", False)
                     or getattr(self, "active_reminder_alert", None) is not None
                     or getattr(self, "active_update_alert", None) is not None
@@ -1081,8 +1183,15 @@ class NotchWidget(QWidget):
                     self._cursor_outside_start_time = None
                     self.collapse_to_idle()
 
-        # Keystroke polling for live typed character capture (only letters, numbers, symbols)
-        if user32:
+        # Keystroke polling for live typed character capture (only when echo enabled and notch is awake)
+        ghost_sleeping = (
+            getattr(self, "is_translucent", False)
+            and not self._is_hovered
+            and not self.is_typing
+            and not self.is_blinking
+            and self.is_notch_in_ground_state()
+        )
+        if user32 and getattr(self, "idle_typing_echo_enabled", True) and not ghost_sleeping:
             ctrl_down = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
             alt_down = bool(user32.GetAsyncKeyState(0x12) & 0x8000)
             win_down = bool((user32.GetAsyncKeyState(0x5B) & 0x8000) or (user32.GetAsyncKeyState(0x5C) & 0x8000))
@@ -1104,7 +1213,7 @@ class NotchWidget(QWidget):
                         )
 
                         if is_new_press or is_repeat:
-                            if (self.time_peek_active or self.task_peek_active or 
+                            if (self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active or 
                                 self.expression_active or self.target_flat_eyes > 0 or 
                                 self.target_half_closed > 0 or self.override_pupil or 
                                 abs(self.target_eyes_offset_x) > 0.1):
@@ -1156,6 +1265,42 @@ class NotchWidget(QWidget):
         else:
             self.time_peek_val = max(0.0, self.time_peek_val - 0.08)
 
+        if self.status_toast_active:
+            self.status_toast_val = min(1.0, self.status_toast_val + 0.10)
+        else:
+            self.status_toast_val = max(0.0, self.status_toast_val - 0.10)
+
+        # Smooth slow startup "Hello" greeting envelope (~4.35s total)
+        if self.hello_peek_active:
+            if self.hello_start_ts <= 0.0:
+                self.hello_reveal = 0.0
+                self.hello_opacity = 0.0
+                self.hello_y_offset = 5.0
+            else:
+                elapsed = max(0.0, time.monotonic() - self.hello_start_ts)
+                if elapsed < 1.75:
+                    t_rev = elapsed / 1.75
+                    self.hello_reveal = 1.0 - (1.0 - t_rev) ** 3
+                    t_fade = min(1.0, elapsed / 1.05)
+                    self.hello_opacity = t_fade * t_fade * (3.0 - 2.0 * t_fade)
+                    t_rise = min(1.0, elapsed / 1.35)
+                    self.hello_y_offset = 5.0 * ((1.0 - t_rise) ** 3)
+                elif elapsed < 3.35:
+                    self.hello_reveal = 1.0
+                    self.hello_opacity = 1.0
+                    self.hello_y_offset = 0.0
+                else:
+                    t_out = min(1.0, (elapsed - 3.35) / 1.00)
+                    ease_out = t_out * t_out * (3.0 - 2.0 * t_out)
+                    self.hello_reveal = 1.0
+                    self.hello_opacity = max(0.0, 1.0 - ease_out)
+                    self.hello_y_offset = -5.0 * ease_out
+        else:
+            self.hello_opacity = max(0.0, self.hello_opacity - 0.10)
+            if self.hello_opacity <= 0.0:
+                self.hello_reveal = 0.0
+                self.hello_y_offset = 0.0
+
         # Smooth lerp interpolation of eye expression and position parameters (tuned for 60 fps)
         self.current_left_eye_scale_x += (self.target_left_eye_scale_x - self.current_left_eye_scale_x) * 0.14
         self.current_left_eye_scale_y += (self.target_left_eye_scale_y - self.current_left_eye_scale_y) * 0.14
@@ -1191,8 +1336,8 @@ class NotchWidget(QWidget):
         # When mouse has settled (idle >= 1.8s) and notch is in ground state, trigger eye expressions!
         if idle_duration >= 1.8 and not getattr(self, "idle_expression_triggered", False):
             self.idle_expression_triggered = True
-            if not (self._is_hovered or self.is_typing or self.is_creating_task or 
-                    self.time_peek_active or self.task_peek_active or self.expression_active or
+            if not (ghost_sleeping or self._is_hovered or self.is_typing or self.is_creating_task or 
+                    self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active or self.expression_active or
                     self.timer_in_notch or self.timer_is_running):
                 self.trigger_random_expression()
 
@@ -1222,6 +1367,15 @@ class NotchWidget(QWidget):
         # Smooth lerp interpolation towards target (tuned for 60 fps)
         self.pupil_x += (target_x - self.pupil_x) * 0.16
         self.pupil_y += (target_y - self.pupil_y) * 0.16
+
+        # Throttle eye_timer in Ghost Island sleep to cut idle CPU & battery drain
+        settled_ghost = ghost_sleeping and idle_duration >= 1.8 and (abs(self.pupil_x) + abs(self.pupil_y) < 0.02)
+        if settled_ghost:
+            if self.eye_timer.interval() != 140:
+                self.eye_timer.setInterval(140)
+            return
+        elif self.eye_timer.interval() != 16:
+            self.eye_timer.setInterval(16)
 
         self.update()
 
@@ -1362,9 +1516,12 @@ class NotchWidget(QWidget):
             if hasattr(self, "voice_command_service") and self.voice_command_service.is_active_command:
                 self.voice_command_service.cancel_active()
 
-        # 1. Exit AI chat mode
-        if getattr(self, "ai_chat_in_notch", False) and entering_mode != "ai_chat":
+        # 1. Exit AI chat mode (also exits the compact voice-answer variant)
+        if getattr(self, "ai_chat_in_notch", False) and (
+            entering_mode != "ai_chat" or getattr(self, "voice_answer_in_notch", False)
+        ):
             self.ai_chat_in_notch = False
+            self.voice_answer_in_notch = False
             self.ai_is_thinking = False
             self.ai_is_listening = False
             self.hover_ai_close = False
@@ -1388,6 +1545,10 @@ class NotchWidget(QWidget):
                 if hasattr(self.ai_chat_widget, "is_recording") and self.ai_chat_widget.is_recording:
                     self.ai_chat_widget.stop_voice_recording()
                 self.ai_chat_widget.hide()
+            if hasattr(self, "voice_answer_widget") and self.voice_answer_widget:
+                if hasattr(self.voice_answer_widget, "is_recording") and self.voice_answer_widget.is_recording:
+                    self.voice_answer_widget.stop_voice_recording()
+                self.voice_answer_widget.hide()
 
         # 2. Exit Notes Grid mode
         if getattr(self, "notes_in_notch", False) and entering_mode != "notes":
@@ -1501,6 +1662,14 @@ class NotchWidget(QWidget):
                 self.bucket_widget.hide()
             if hasattr(self, "bucket_collapse_timer"):
                 self.bucket_collapse_timer.stop()
+
+        # 8f. Exit Ticky Drop stage
+        if getattr(self, "ticky_drop_in_notch", False) and entering_mode != "ticky_drop":
+            self.ticky_drop_in_notch = False
+            if hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget:
+                self.ticky_drop_widget.hide()
+            if hasattr(self, "ticky_drop_service") and self.ticky_drop_service:
+                self.ticky_drop_service.stop_server()
 
         # 0. High priority exit for reminder alert (takes priority over everything)
         if entering_mode == "reminder_alert":
@@ -1907,6 +2076,8 @@ class NotchWidget(QWidget):
             self.update_dashboard_geometry()
         if getattr(self, "bucket_in_notch", False) and hasattr(self, "bucket_widget") and self.bucket_widget.isVisible():
             self.update_bucket_geometry()
+        if getattr(self, "ticky_drop_in_notch", False) and hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget.isVisible():
+            self.update_ticky_drop_geometry()
 
     def _suspend_reminders_list_for_creation(self):
         """Hide the reminders list child while a task/note editor owns the extended area."""
@@ -2356,6 +2527,52 @@ class NotchWidget(QWidget):
                 self.sub_pill.hide_animated()
             self.collapse_to_idle(force=True)
 
+    def show_voice_answer_in_notch(self, query=""):
+        """Compact voice-answer state: spoken query + Ticky reply, no eyes/mode header."""
+        self._exit_conflicting_modes("ai_chat")
+        self.unhover_collapse_timer.stop()
+        if hasattr(self, "sub_pill_hover_timer"):
+            self.sub_pill_hover_timer.stop()
+        if hasattr(self, "sub_pill_leave_timer"):
+            self.sub_pill_leave_timer.stop()
+        self.cancel_idle_animations()
+        self.is_creating_task = False
+        self.is_creating_note = False
+        self.task_input_edit.hide()
+        self.note_input_edit.hide()
+        self.tasks_in_notch = False
+        self.notes_in_notch = False
+        self.add_expanded = False
+        self.ai_chat_in_notch = True
+        self.voice_answer_in_notch = True
+        self._is_hovered = True
+
+        self.animate_to(480, 240)
+        self.update_ai_chat_geometry()
+        if hasattr(self, "ai_chat_widget") and self.ai_chat_widget:
+            self.ai_chat_widget.hide()
+        if hasattr(self, "voice_answer_widget") and self.voice_answer_widget:
+            self.voice_answer_widget.show()
+            self.voice_answer_widget.reset_conversation()
+            if query:
+                self.voice_answer_widget.input_field.setText(query)
+                QTimer.singleShot(
+                    80, lambda q=query: self.voice_answer_widget.send_message(q)
+                )
+            self.voice_answer_widget.input_field.setFocus()
+        if hasattr(self, "sub_pill") and self.sub_pill:
+            self.sub_pill.set_vertical_mode(False)
+            self.sub_pill.hide()
+        self.update()
+
+    def collapse_voice_answer(self):
+        """Close the compact voice-answer state and restore the pre-voice notch state."""
+        if getattr(self, "_voice_restore_snapshot", None) is not None:
+            self._on_voice_auto_return_timeout()
+        else:
+            self._exit_conflicting_modes("idle")
+            self.collapse_to_idle(force=True)
+
     def show_ai_chat_in_notch(self):
         """Expands notch to show mini AI chat interface with eyes at center top and vertical sub-pill on right."""
         self._exit_conflicting_modes("ai_chat")
@@ -2379,6 +2596,8 @@ class NotchWidget(QWidget):
         target_h = 240
         self.animate_to(target_w, target_h)
         self.update_ai_chat_geometry()
+        if hasattr(self, "voice_answer_widget") and self.voice_answer_widget:
+            self.voice_answer_widget.hide()
         if hasattr(self, "ai_chat_widget") and self.ai_chat_widget:
             self.ai_chat_widget.show()
             self.ai_chat_widget.input_field.setFocus()
@@ -3726,16 +3945,31 @@ class NotchWidget(QWidget):
 
     def set_ai_listening_state(self, listening: bool):
         self.ai_is_listening = listening
+        if hasattr(self, "game_mode_monitor") and self.game_mode_monitor:
+            self.game_mode_monitor.stop()
+            self.game_mode_monitor.wait(500)
+        if hasattr(self, "_gaming_hud_worker") and self._gaming_hud_worker:
+            self._gaming_hud_worker.stop()
+            self._gaming_hud_worker.wait(500)
+        if hasattr(self, "ticky_drop_service") and self.ticky_drop_service:
+            self.ticky_drop_service.stop_server()
+        if hasattr(self, "device_monitor") and self.device_monitor:
+            self.device_monitor.stop()
+            self.device_monitor.wait(500)
         if hasattr(self, "voice_command_service") and self.voice_command_service:
             self.voice_command_service.set_external_mic_busy(bool(listening))
         self.update()
 
     def update_ai_chat_geometry(self):
+        margin_x = 16
+        top_y = 36
+        w = max(100, self.width() - (margin_x * 2))
+        h = max(50, self.height() - top_y - 10)
+        if getattr(self, "voice_answer_in_notch", False):
+            if hasattr(self, "voice_answer_widget") and self.voice_answer_widget:
+                self.voice_answer_widget.setGeometry(margin_x, top_y, w, h)
+            return
         if hasattr(self, "ai_chat_widget") and self.ai_chat_widget:
-            margin_x = 16
-            top_y = 36
-            w = max(100, self.width() - (margin_x * 2))
-            h = max(50, self.height() - top_y - 10)
             self.ai_chat_widget.setGeometry(margin_x, top_y, w, h)
 
     # ------------------------------------------------------------------
@@ -3947,15 +4181,10 @@ class NotchWidget(QWidget):
                 return True
         return False
 
-    def _capture_voice_restore_snapshot(self):
-        """Capture whatever state the notch is currently in before a voice action temporarily takes over."""
-        if getattr(self, "_voice_auto_return_active", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
-            # Keep the true original pre-voice snapshot across chained voice commands
-            return
-        if getattr(self, "voice_command_in_notch", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
-            return
+    def _snapshot_current_state(self) -> dict:
+        """Capture visible, translucency, page, timer, media, and modal state."""
         was_trans = getattr(self, "is_translucent", False) or (getattr(self, "_idle_translucent_opacity", 1.0) < 0.99)
-        self._voice_restore_snapshot = {
+        return {
             "visible": self.isVisible(),
             "translucent": was_trans,
             "hovered": bool(self._is_hovered),
@@ -3968,8 +4197,101 @@ class NotchWidget(QWidget):
             "reminders_in_notch": bool(getattr(self, "reminders_in_notch", False)),
             "calendar_in_notch": bool(getattr(self, "calendar_in_notch", False)),
             "bucket_in_notch": bool(getattr(self, "bucket_in_notch", False)),
+            "ticky_drop_in_notch": bool(getattr(self, "ticky_drop_in_notch", False)),
             "ai_chat_in_notch": bool(getattr(self, "ai_chat_in_notch", False)),
+            "voice_answer_in_notch": bool(getattr(self, "voice_answer_in_notch", False)),
         }
+
+    def _clear_stage_overlays_for_peek(self):
+        """Temporarily hide overlay widgets before displaying a compact notch peek/toast."""
+        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+            self.sub_pill.hide()
+        for attr in ("weather_widget", "hardware_widget", "dashboard_widget", "reminder_widget",
+                     "calendar_widget", "bucket_widget", "ticky_drop_widget", "ai_chat_widget", "app_search_widget"):
+            w = getattr(self, attr, None)
+            if w and w.isVisible():
+                w.hide()
+        for flag in ("tasks_in_notch", "notes_in_notch", "reminders_in_notch", "calendar_in_notch",
+                     "bucket_in_notch", "ticky_drop_in_notch", "ai_chat_in_notch", "app_search_in_notch", "media_in_notch",
+                     "add_expanded", "empty_notes_showing", "empty_reminders_showing", "is_creating_task",
+                     "is_creating_note", "is_creating_reminder", "voice_command_in_notch", "dictation_in_notch"):
+            if hasattr(self, flag):
+                setattr(self, flag, False)
+        self.notch_page = 0
+        self._is_hovered = False
+
+    def _restore_state_snapshot(self, snap):
+        """Restore whatever notch state was active prior to a temporary toast or voice peek."""
+        if not snap:
+            self.collapse_to_idle(force=True)
+            return
+
+        was_visible = snap.get("visible", True)
+        was_translucent = snap.get("translucent", False)
+        was_media = snap.get("media_in_notch", False)
+        was_timer = snap.get("timer_in_notch", False)
+        was_timer_running = snap.get("timer_is_running", False)
+        was_page = snap.get("notch_page", 0)
+
+        self.timer_in_notch = True if (was_timer_running or self.timer_is_running) else was_timer
+
+        if was_media:
+            self.show_media_in_notch()
+            return
+        if self.timer_in_notch or self.timer_is_running:
+            self._exit_conflicting_modes("timer")
+            self._is_hovered = False
+            self.update_notch_timer_geometry()
+            self.update()
+            return
+        if snap.get("voice_answer_in_notch"):
+            self.show_voice_answer_in_notch()
+            return
+        if snap.get("ai_chat_in_notch"):
+            self.show_ai_chat_in_notch()
+            return
+        if snap.get("tasks_in_notch"):
+            self.show_tasks_in_notch()
+            return
+        if snap.get("notes_in_notch"):
+            self.show_notes_in_notch()
+            return
+        if snap.get("reminders_in_notch"):
+            self.show_reminders_in_notch()
+            return
+        if snap.get("calendar_in_notch"):
+            self.show_calendar_in_notch()
+            return
+        if snap.get("bucket_in_notch"):
+            self.show_bucket_in_notch()
+            return
+        if snap.get("ticky_drop_in_notch"):
+            self.show_ticky_drop_in_notch()
+            return
+        if was_page == 1:
+            self.show_weather_in_notch()
+            return
+        if was_page == 2:
+            self.show_hardware_in_notch()
+            return
+        if snap.get("hovered") and self._is_cursor_inside_notch_or_subpill():
+            self._is_hovered = True
+            self.set_notch_page(0)
+            return
+
+        self.collapse_to_idle(force=True)
+        if was_translucent and was_visible:
+            self.fade_to_translucent(duration=900)
+        if not was_visible:
+            QTimer.singleShot(320, self.hide)
+
+    def _capture_voice_restore_snapshot(self):
+        """Capture whatever state the notch is currently in before a voice action temporarily takes over."""
+        if getattr(self, "_voice_auto_return_active", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
+            return
+        if getattr(self, "voice_command_in_notch", False) and getattr(self, "_voice_restore_snapshot", None) is not None:
+            return
+        self._voice_restore_snapshot = self._snapshot_current_state()
 
     def _arm_voice_auto_return(self, duration_ms: int = 4200):
         """Auto-return to the pre-voice snapshot after duration_ms unless cursor is hovered."""
@@ -4027,89 +4349,14 @@ class NotchWidget(QWidget):
             self.target_eyes_scroll_y = 0.0
             self.eyes_scroll_y = 0.0
 
-        if not snap:
-            self.collapse_to_idle(force=True)
-            return
-
-        was_visible = snap.get("visible", True)
-        was_translucent = snap.get("translucent", False)
-        was_media = snap.get("media_in_notch", False)
-        was_timer = snap.get("timer_in_notch", False)
-        was_timer_running = snap.get("timer_is_running", False)
-        was_page = snap.get("notch_page", 0)
-
-        if was_timer_running or self.timer_is_running:
-            self.timer_in_notch = True
-        else:
-            self.timer_in_notch = was_timer
-
-        if was_media:
-            self.show_media_in_notch()
-            return
-        if self.timer_in_notch or self.timer_is_running:
-            self._exit_conflicting_modes("timer")
-            self._is_hovered = False
-            self.update_notch_timer_geometry()
-            self.update()
-            return
-        if snap.get("ai_chat_in_notch"):
-            self.show_ai_chat_in_notch()
-            return
-        if snap.get("tasks_in_notch"):
-            self.show_tasks_in_notch()
-            return
-        if snap.get("notes_in_notch"):
-            self.show_notes_in_notch()
-            return
-        if snap.get("reminders_in_notch"):
-            self.show_reminders_in_notch()
-            return
-        if snap.get("calendar_in_notch"):
-            self.show_calendar_in_notch()
-            return
-        if snap.get("bucket_in_notch"):
-            self.show_bucket_in_notch()
-            return
-        if was_page == 1:
-            self.show_weather_in_notch()
-            return
-        if was_page == 2:
-            self.show_hardware_in_notch()
-            return
-        if snap.get("hovered") and self._is_cursor_inside_notch_or_subpill():
-            self._is_hovered = True
-            self.set_notch_page(0)
-            return
-
-        # Otherwise, cleanly restore idle ground stage (and translucency / hidden if prior state had it)
-        self.collapse_to_idle(force=True)
-        if was_translucent and was_visible:
-            self.fade_to_translucent(duration=900)
-        if not was_visible:
-            QTimer.singleShot(320, self.hide)
+        self._restore_state_snapshot(snap)
 
     def start_voice_time_peek(self, duration_ms: int = 3800):
         """Show the idle-style scrolling time & date peek from any state, then return to previous state."""
         self._capture_voice_restore_snapshot()
         self.cancel_idle_animations()
         self.unhover_collapse_timer.stop()
-        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
-            self.sub_pill.hide()
-
-        # Temporarily clear stage overlays visually (snapshot holds real state to restore)
-        for attr in ("weather_widget", "hardware_widget", "dashboard_widget", "reminder_widget",
-                     "calendar_widget", "bucket_widget", "ai_chat_widget", "app_search_widget"):
-            w = getattr(self, attr, None)
-            if w and w.isVisible():
-                w.hide()
-        for flag in ("tasks_in_notch", "notes_in_notch", "reminders_in_notch", "calendar_in_notch",
-                     "bucket_in_notch", "ai_chat_in_notch", "app_search_in_notch", "media_in_notch",
-                     "add_expanded", "empty_notes_showing", "empty_reminders_showing", "is_creating_task",
-                     "is_creating_note", "is_creating_reminder", "voice_command_in_notch", "dictation_in_notch"):
-            if hasattr(self, flag):
-                setattr(self, flag, False)
-        self.notch_page = 0
-        self._is_hovered = False
+        self._clear_stage_overlays_for_peek()
 
         if not self.isVisible():
             self.show()
@@ -4120,6 +4367,98 @@ class NotchWidget(QWidget):
         self.animate_to(peek_w, 36, duration=280, easing=QEasingCurve.Type.OutQuad)
         self.update()
         self._arm_voice_auto_return(duration_ms)
+
+    def _on_bluetooth_connected(self, device_name: str, battery_pct):
+        self.show_status_toast({
+            "kind": "bluetooth",
+            "title": (device_name or "Bluetooth").strip(),
+            "battery": battery_pct,
+        })
+
+    def _on_bluetooth_battery_updated(self, device_name: str, battery_pct):
+        if (
+            self.status_toast_active
+            and isinstance(self.status_toast_data, dict)
+            and self.status_toast_data.get("kind") == "bluetooth"
+            and self.status_toast_data.get("title") == (device_name or "").strip()
+        ):
+            self.status_toast_data["battery"] = battery_pct
+            new_w = self._calc_status_toast_width(self.status_toast_data)
+            self.animate_to(new_w, 40, duration=200, easing=QEasingCurve.Type.OutCubic)
+            self.update()
+
+    def _on_charger_connected(self, battery_pct):
+        self.show_status_toast({
+            "kind": "charger",
+            "title": "Charging",
+            "battery": battery_pct,
+        })
+
+    def _calc_status_toast_width(self, data: dict) -> int:
+        font = QFont(config.load_font_family("DM Sans"))
+        font.setPointSizeF(9.8)
+        font.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetricsF(font)
+        title = str(data.get("title") or "")
+        text_w = min(190.0, max(44.0, float(fm.horizontalAdvance(title))))
+        right_w = 46.0 if (data.get("battery") is not None or data.get("kind") == "charger") else 24.0
+        # Left padding (10) + icon badge (26) + gap (10) + text + gap (12) + right pill + right padding (12)
+        return max(self.idle_w + 56, int(10.0 + 26.0 + 10.0 + text_w + 12.0 + right_w + 12.0))
+
+    def show_status_toast(self, data: dict, duration_ms: int = 3800):
+        """Display a transient Bluetooth or Charger notification in the Dynamic Island."""
+        if not data or not config.load_device_notifications_enabled(True):
+            return
+        if getattr(self, "gaming_mode_active", False):
+            return
+        if (
+            getattr(self, "dictation_in_notch", False)
+            or getattr(self, "voice_command_in_notch", False)
+            or getattr(self, "active_reminder_alert", None) is not None
+            or getattr(self, "active_update_alert", None) is not None
+            or getattr(self, "is_creating_task", False)
+            or getattr(self, "is_creating_note", False)
+            or getattr(self, "is_creating_reminder", False)
+        ):
+            return
+        if getattr(self, "hello_peek_active", False):
+            QTimer.singleShot(1400, lambda d=dict(data), ms=duration_ms: self.show_status_toast(d, ms))
+            return
+
+        if not self.status_toast_active and self._status_toast_snapshot is None:
+            self._status_toast_snapshot = self._snapshot_current_state()
+
+        self.cancel_idle_animations()
+        self.unhover_collapse_timer.stop()
+        self._clear_stage_overlays_for_peek()
+
+        self.status_toast_data = dict(data)
+        self.status_toast_active = True
+        self.target_eyes_scroll_y = 38.0
+        if not self.isVisible():
+            self.show()
+        self.wake_to_opaque(duration=220)
+        self.ensure_stays_on_top()
+
+        target_w = self._calc_status_toast_width(self.status_toast_data)
+        self.animate_to(target_w, 40, duration=300, easing=QEasingCurve.Type.OutCubic)
+        self.status_toast_restore_timer.start(duration_ms)
+        self.update()
+
+    def end_status_toast(self):
+        """Finish Bluetooth/Charger toast and restore previous notch state."""
+        if not self.status_toast_active and self._status_toast_snapshot is None:
+            return
+        snap = self._status_toast_snapshot
+        self.status_toast_active = False
+        self.status_toast_data = None
+        self.status_toast_val = 0.0
+        self._status_toast_snapshot = None
+        self.target_eyes_scroll_y = 0.0
+        if snap and snap.get("hovered") and not self._is_cursor_inside_notch_or_subpill():
+            snap = dict(snap)
+            snap["hovered"] = False
+        self._restore_state_snapshot(snap)
 
     def execute_voice_command(self, cmd):
         """Execute a parsed VoiceCommand using Ticky's existing UI/UX components."""
@@ -4133,6 +4472,11 @@ class NotchWidget(QWidget):
             self.show()
         self.wake_to_opaque(duration=200)
         self.ensure_stays_on_top()
+
+        if action == "toggle_gaming_mode":
+            self._cancel_voice_auto_return()
+            self.set_gaming_mode(params.get("enabled"), source="manual")
+            return
 
         if action == "time_peek":
             self.start_voice_time_peek(3800)
@@ -4235,6 +4579,11 @@ class NotchWidget(QWidget):
             self._arm_voice_auto_return(4500)
             return
 
+        if action == "show_ticky_drop":
+            self._cancel_voice_auto_return()
+            self.show_ticky_drop_in_notch(import_bucket=False)
+            return
+
         if action == "show_bucket":
             self.show_bucket_in_notch(dragging=False)
             self._arm_voice_auto_return(4500)
@@ -4303,13 +4652,9 @@ class NotchWidget(QWidget):
             return
 
         if action == "ask_ai":
-            self._cancel_voice_auto_return()
-            self.show_ai_chat_in_notch()
-            query = (params.get("query") or "").strip()
-            if query and hasattr(self, "ai_chat_widget") and self.ai_chat_widget:
-                self.ai_chat_widget.input_field.setText(query)
-                if hasattr(self.ai_chat_widget, "send_message"):
-                    QTimer.singleShot(120, self.ai_chat_widget.send_message)
+            # Keep the pre-voice snapshot so this compact view auto-falls-back.
+            self.show_voice_answer_in_notch((params.get("query") or "").strip())
+            self._arm_voice_auto_return(12000)
             return
 
         if action == "app_search":
@@ -4533,6 +4878,8 @@ class NotchWidget(QWidget):
         """Returns the optimal (width, height) tailored for the active notch page."""
         if getattr(self, "bucket_in_notch", False):
             return BUCKET_NOTCH_WIDTH, BUCKET_NOTCH_HEIGHT
+        if getattr(self, "ticky_drop_in_notch", False):
+            return DROP_NOTCH_WIDTH, DROP_NOTCH_HEIGHT
         if page == 1:
             return WEATHER_NOTCH_WIDTH, WEATHER_NOTCH_HEIGHT
         elif page == 2:
@@ -4568,6 +4915,7 @@ class NotchWidget(QWidget):
                     or getattr(self, "app_search_in_notch", False)
                     or getattr(self, "calendar_in_notch", False)
                     or getattr(self, "bucket_in_notch", False)
+                    or getattr(self, "ticky_drop_in_notch", False)
                     or getattr(self, "active_reminder_alert", None) is not None
                     or getattr(self, "active_update_alert", None) is not None)
 
@@ -4896,6 +5244,48 @@ class NotchWidget(QWidget):
         self.bucket_collapse_timer.stop()
         self.collapse_to_idle(force=True)
 
+    def start_quick_screen_capture(self):
+        """Hide the notch briefly, let user drag-select a screen region, and save to clipboard + Bucket."""
+        screen = self.screen() or QApplication.primaryScreen()
+        self.unhover_collapse_timer.stop()
+        if hasattr(self, "sub_pill_hover_timer"):
+            self.sub_pill_hover_timer.stop()
+        if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
+            self.sub_pill.hide()
+        self._set_dashboard_visible(False)
+        self._is_hovered = False
+        self.hover_capture_btn = False
+        self.cancel_idle_animations()
+        self.hide()
+
+        def _launch_overlay():
+            from widgets.screen_snip import ScreenCaptureOverlay
+            overlay = ScreenCaptureOverlay(screen=screen)
+            self._capture_overlay = overlay
+            overlay.captured.connect(self._on_screen_captured)
+            overlay.cancelled.connect(self._on_screen_capture_cancelled)
+            overlay.show()
+            overlay.activateWindow()
+            overlay.raise_()
+
+        QTimer.singleShot(180, _launch_overlay)
+
+    def _on_screen_captured(self, img):
+        self._capture_overlay = None
+        from utils import bucket_service
+        stamp = QDateTime.currentDateTime().toString("hh-mm-ss")
+        bucket_service.capture_image(img, title=f"Screenshot {stamp}")
+        self.collapse_to_idle(force=True)
+        self.show()
+        self.ensure_stays_on_top()
+        self.show_status_toast({"kind": "capture", "title": "Saved to Bucket", "battery": None}, duration_ms=2400)
+
+    def _on_screen_capture_cancelled(self):
+        self._capture_overlay = None
+        self.collapse_to_idle(force=True)
+        self.show()
+        self.ensure_stays_on_top()
+
     def _on_bucket_unhover_timeout(self):
         if not getattr(self, "bucket_in_notch", False) or getattr(self, "_drag_over", False):
             return
@@ -4912,6 +5302,42 @@ class NotchWidget(QWidget):
             w = min(BUCKET_PANEL_W, max(100, self.width() - BUCKET_PADDING_X * 2))
             h = max(60, self.height() - BUCKET_PADDING_Y * 2)
             self.bucket_widget.setGeometry((self.width() - w) // 2, BUCKET_PADDING_Y, w, h)
+
+    def show_ticky_drop_in_notch(self, import_bucket: bool = False):
+        """Open Ticky Drop in the notch for zero-app QR LAN transfers."""
+        if not getattr(self, "ticky_drop_in_notch", False):
+            self._exit_conflicting_modes("ticky_drop")
+            self.ticky_drop_in_notch = True
+            self._is_hovered = True
+        self.cancel_idle_animations()
+        self.wake_to_opaque(duration=200)
+        if not self.isVisible():
+            self.show()
+        if hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget:
+            if import_bucket and not self.ticky_drop_service.list_items():
+                self.ticky_drop_service.import_from_bucket()
+            self.ticky_drop_widget.activate_session()
+            self.animate_to(DROP_NOTCH_WIDTH, DROP_NOTCH_HEIGHT)
+            self.update_ticky_drop_geometry()
+            self.ticky_drop_widget.show()
+            self.ticky_drop_widget.raise_()
+        self.update()
+
+    def collapse_ticky_drop(self):
+        if not getattr(self, "ticky_drop_in_notch", False):
+            return
+        self.ticky_drop_in_notch = False
+        if hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget:
+            self.ticky_drop_widget.hide()
+        if hasattr(self, "ticky_drop_service") and self.ticky_drop_service:
+            self.ticky_drop_service.stop_server()
+        self.collapse_to_idle(force=True)
+
+    def update_ticky_drop_geometry(self):
+        if hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget:
+            w = max(200, self.width() - DROP_PADDING_X * 2)
+            h = max(100, self.height() - DROP_PADDING_Y * 2)
+            self.ticky_drop_widget.setGeometry((self.width() - w) // 2, DROP_PADDING_Y, w, h)
 
     def _open_bucket_item(self, item_id):
         for item in bucket_service.load_items():
@@ -4944,7 +5370,8 @@ class NotchWidget(QWidget):
         if self._drop_blocked_by_stage() or not self._mime_is_useful(event.mimeData()):
             return
         self._drag_over = True
-        self.show_bucket_in_notch(dragging=True)
+        if not getattr(self, "ticky_drop_in_notch", False):
+            self.show_bucket_in_notch(dragging=True)
         event.setDropAction(Qt.DropAction.CopyAction)
         event.acceptProposedAction()
 
@@ -4981,6 +5408,10 @@ class NotchWidget(QWidget):
         useful = self._mime_is_useful(mime)
         event.setDropAction(Qt.DropAction.CopyAction)
         event.acceptProposedAction()
+        if getattr(self, "ticky_drop_in_notch", False) and hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget:
+            if useful:
+                self.ticky_drop_widget.handle_drop_mime(mime)
+            return
         captured = bucket_service.capture_mime(mime) if useful else []
         if hasattr(self, "bucket_widget") and self.bucket_widget:
             self.bucket_widget.set_dragging(False)
@@ -5033,6 +5464,8 @@ class NotchWidget(QWidget):
         if not force and getattr(self, "calendar_in_notch", False):
             return
         if not force and getattr(self, "bucket_in_notch", False):
+            return
+        if not force and getattr(self, "ticky_drop_in_notch", False):
             return
         # A drag hovering the notch must not lose its drop target mid-flight.
         if getattr(self, "_drag_over", False):
@@ -5113,6 +5546,7 @@ class NotchWidget(QWidget):
         self._complete_row_progress = 0.0
         # Reset mini AI chat in notch
         self.ai_chat_in_notch = False
+        self.voice_answer_in_notch = False
         self.ai_is_thinking = False
         self.ai_is_listening = False
         self.hover_ai_close = False
@@ -5121,6 +5555,10 @@ class NotchWidget(QWidget):
             if hasattr(self.ai_chat_widget, "is_recording") and self.ai_chat_widget.is_recording:
                 self.ai_chat_widget.stop_voice_recording()
             self.ai_chat_widget.hide()
+        if hasattr(self, "voice_answer_widget") and self.voice_answer_widget:
+            if hasattr(self.voice_answer_widget, "is_recording") and self.voice_answer_widget.is_recording:
+                self.voice_answer_widget.stop_voice_recording()
+            self.voice_answer_widget.hide()
         # Reset media player in notch. A player only suspended for a creation flow
         # keeps its pending reopen — collapsing must not swallow it.
         if not getattr(self, "media_suspended", False):
@@ -5188,7 +5626,7 @@ class NotchWidget(QWidget):
     def trigger_random_idle_behavior(self):
         """Randomly triggers time peek, rich eye expressions, or task peek during idle."""
         if (self._is_hovered or self.is_typing or self.is_creating_task or 
-            self.add_expanded or self.time_peek_active or self.task_peek_active or 
+            self.add_expanded or self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active or 
             self.expression_active or self.height() > 44 or getattr(self, "active_reminder_alert", None) is not None or getattr(self, "active_update_alert", None) is not None):
             self.idle_cycle_timer.setInterval(random.randint(4000, 6000))
             return
@@ -5253,9 +5691,56 @@ class NotchWidget(QWidget):
         target_w = int(max_t_w + 44.0)
         return max(self.idle_w, target_w)
 
+    def _get_hello_font_family(self) -> str:
+        """Load Google Fonts 'Freehand' strictly for the startup Hello greeting."""
+        if self._hello_font_family is None:
+            if "Freehand" in QFontDatabase.families():
+                self._hello_font_family = "Freehand"
+            else:
+                from utils.bundle import bundle_root
+                font_path = os.path.join(bundle_root(), "styles", "fonts", "Freehand-Regular.ttf")
+                if os.path.isfile(font_path):
+                    fid = QFontDatabase.addApplicationFont(font_path)
+                    fams = QFontDatabase.applicationFontFamilies(fid) if fid >= 0 else []
+                    self._hello_font_family = fams[0] if fams else "Freehand"
+                else:
+                    self._hello_font_family = "Freehand"
+        return self._hello_font_family
+
+    def start_startup_hello(self, from_startup: bool = False):
+        """Show a slow Freehand 'Hello' greeting inside the idle notch after startup."""
+        if not from_startup and (not self.isVisible() or not self.is_notch_in_ground_state() or self.is_typing):
+            return
+        if self.expression_active:
+            self.expression_restore_timer.stop()
+            self.reset_expression()
+        self.hello_peek_active = True
+        self.hello_start_ts = time.monotonic()
+        self.hello_opacity = 0.0
+        self.hello_reveal = 0.0
+        self.hello_y_offset = 5.0
+        self.target_eyes_scroll_y = 38.0
+        target_w = max(self.idle_w, 174)
+        if from_startup:
+            self.eyes_scroll_y = 38.0
+            self.resize(target_w, 42)
+            self.reposition_notch()
+        else:
+            self.animate_to(target_w, 42, duration=560, easing=QEasingCurve.Type.OutCubic)
+        self.hello_peek_restore_timer.start(4400)
+
+    def end_startup_hello(self):
+        """Smoothly restore eyes and idle notch geometry after the startup greeting."""
+        if not self.hello_peek_active:
+            return
+        self.hello_peek_active = False
+        self.target_eyes_scroll_y = 0.0
+        if not self._is_hovered and not self.is_creating_task and self.isVisible():
+            self.animate_to(self.idle_w, self.idle_h, duration=480, easing=QEasingCurve.Type.OutCubic)
+
     def start_time_peek(self):
         """Eyes scroll down, time & date roll in, notch slightly enlarges, stays for ~3.8s, then rolls back."""
-        if self._is_hovered or self.is_typing or self.time_peek_active or self.task_peek_active:
+        if self._is_hovered or self.is_typing or self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active:
             return
         if self.expression_active:
             self.expression_restore_timer.stop()
@@ -5290,7 +5775,7 @@ class NotchWidget(QWidget):
         - Curious asymmetric eyes (one big, one small eye)
         - Flat line eyes '- -'
         """
-        if self._is_hovered or self.is_typing or self.time_peek_active or self.task_peek_active:
+        if self._is_hovered or self.is_typing or self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active:
             return
 
         self.expression_active = True
@@ -5385,7 +5870,7 @@ class NotchWidget(QWidget):
 
     def start_task_peek(self, task_title):
         """Expands notch into a spacious pill (width up to 430px, height 42px), shows random task with original task style, and shifts eyes opposite with half-closed or curious expression."""
-        if self._is_hovered or self.is_typing or self.task_peek_active or self.time_peek_active:
+        if self._is_hovered or self.is_typing or self.hello_peek_active or self.status_toast_active or self.task_peek_active or self.time_peek_active:
             return
         if self.expression_active:
             self.expression_restore_timer.stop()
@@ -5496,6 +5981,24 @@ class NotchWidget(QWidget):
 
     def cancel_idle_animations(self):
         """Immediately and cleanly interrupts any active idle animation."""
+        if getattr(self, "status_toast_active", False):
+            self.status_toast_restore_timer.stop()
+            self.status_toast_active = False
+            self.status_toast_data = None
+            self.status_toast_val = 0.0
+            self._status_toast_snapshot = None
+            self.target_eyes_scroll_y = 0.0
+            self.eyes_scroll_y = 0.0
+
+        if getattr(self, "hello_peek_active", False):
+            self.hello_peek_restore_timer.stop()
+            self.hello_peek_active = False
+            self.hello_opacity = 0.0
+            self.hello_reveal = 0.0
+            self.hello_y_offset = 0.0
+            self.target_eyes_scroll_y = 0.0
+            self.eyes_scroll_y = 0.0
+
         if self.time_peek_active:
             self.time_peek_restore_timer.stop()
             self.time_peek_active = False
@@ -5653,6 +6156,8 @@ class NotchWidget(QWidget):
         super().wheelEvent(event)
 
     def enterEvent(self, event):
+        if getattr(self, "gaming_mode_active", False):
+            return
         if getattr(self, "_voice_auto_return_active", False):
             # User hovered over the voice-triggered notch: keep it open until they unhover!
             was_time_peek = self.time_peek_active
@@ -5763,6 +6268,12 @@ class NotchWidget(QWidget):
         if getattr(self, "bucket_in_notch", False):
             if not getattr(self, "_drag_over", False):
                 self.bucket_collapse_timer.start(BUCKET_UNHOVER_TIMEOUT_MS)
+            if event:
+                super().leaveEvent(event)
+            return
+
+        if getattr(self, "ticky_drop_in_notch", False):
+            # Keep QR / Ticky Drop open while user scans from phone until explicitly closed
             if event:
                 super().leaveEvent(event)
             return
@@ -5885,6 +6396,9 @@ class NotchWidget(QWidget):
                 self.hover_card = False
                 self.hover_add_btn = False
                 self.hover_bucket_btn = False
+                self.hover_game_btn = False
+                self.hover_capture_btn = False
+                self.hover_drop_btn = False
                 self.timer_hover_play = False
                 self.timer_hover_restart = False
                 self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -6138,24 +6652,33 @@ class NotchWidget(QWidget):
             else:
                 new_hover_btn = self.add_btn_rect.contains(pos)
                 new_hover_bucket = self.bucket_btn_rect.contains(pos)
+                new_hover_game = self.game_btn_rect.contains(pos)
+                new_hover_capture = self.capture_btn_rect.contains(pos)
+                new_hover_drop = self.drop_btn_rect.contains(pos)
                 new_hover_card = self.task_card_rect.contains(pos)
                 new_hover_cb = self.task_cb_rect.contains(pos)
                 new_hover_play = self.task_play_rect.contains(pos)
                 new_hover_time = hasattr(self, "time_box_rect") and self.time_box_rect.isValid() and self.time_box_rect.contains(pos)
 
-                if new_hover_btn or new_hover_bucket or new_hover_card or new_hover_cb or new_hover_play or new_hover_time:
+                if new_hover_btn or new_hover_bucket or new_hover_game or new_hover_capture or new_hover_drop or new_hover_card or new_hover_cb or new_hover_play or new_hover_time:
                     self.setCursor(Qt.CursorShape.PointingHandCursor)
                 else:
                     self.setCursor(Qt.CursorShape.ArrowCursor)
 
                 if (new_hover_btn != self.hover_add_btn or
                     new_hover_bucket != self.hover_bucket_btn or
+                    new_hover_game != self.hover_game_btn or
+                    new_hover_capture != self.hover_capture_btn or
+                    new_hover_drop != self.hover_drop_btn or
                     new_hover_card != self.hover_card or
                     new_hover_cb != self.hover_cb or
                     new_hover_play != self.hover_play or
                     new_hover_time != getattr(self, "hover_time_box", False)):
                     self.hover_add_btn = new_hover_btn
                     self.hover_bucket_btn = new_hover_bucket
+                    self.hover_game_btn = new_hover_game
+                    self.hover_capture_btn = new_hover_capture
+                    self.hover_drop_btn = new_hover_drop
                     self.hover_card = new_hover_card
                     self.hover_cb = new_hover_cb
                     self.hover_play = new_hover_play
@@ -6219,6 +6742,17 @@ class NotchWidget(QWidget):
     def closeEvent(self, event):
         if hasattr(self, "anim") and self.anim:
             self.anim.stop()
+        if hasattr(self, "game_mode_monitor") and self.game_mode_monitor:
+            self.game_mode_monitor.stop()
+            self.game_mode_monitor.wait(500)
+        if hasattr(self, "_gaming_hud_worker") and self._gaming_hud_worker:
+            self._gaming_hud_worker.stop()
+            self._gaming_hud_worker.wait(500)
+        if hasattr(self, "ticky_drop_service") and self.ticky_drop_service:
+            self.ticky_drop_service.stop_server()
+        if hasattr(self, "device_monitor") and self.device_monitor:
+            self.device_monitor.stop()
+            self.device_monitor.wait(500)
         if hasattr(self, "voice_command_service") and self.voice_command_service:
             self.voice_command_service.shutdown()
         if hasattr(self, "lyrics_service") and self.lyrics_service:
@@ -6420,6 +6954,8 @@ class NotchWidget(QWidget):
                 self.update_dashboard_geometry()
             if getattr(self, "bucket_in_notch", False) and hasattr(self, "bucket_widget") and self.bucket_widget.isVisible():
                 self.update_bucket_geometry()
+            if getattr(self, "ticky_drop_in_notch", False) and hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget.isVisible():
+                self.update_ticky_drop_geometry()
 
         def on_anim_finished():
             self.ensure_stays_on_top()
@@ -6464,6 +7000,10 @@ class NotchWidget(QWidget):
 
             # Bucket mode (chip buttons handle clicks)
             if getattr(self, "bucket_in_notch", False):
+                return
+
+            # Ticky Drop mode (child widgets handle clicks)
+            if getattr(self, "ticky_drop_in_notch", False):
                 return
 
             # Voice dictation or voice command cancel (×) - always interactive regardless of notch height
@@ -6528,10 +7068,13 @@ class NotchWidget(QWidget):
                     # Weather and Hardware monitor pages handle clicks in child widgets
                     return
 
-                # Mini AI chat close button click
+                # Mini AI chat / voice-answer close button click
                 if self.ai_chat_in_notch:
                     if hasattr(self, "notch_ai_close_rect") and self.notch_ai_close_rect.contains(pos):
-                        self.collapse_ai_chat()
+                        if getattr(self, "voice_answer_in_notch", False):
+                            self.collapse_voice_answer()
+                        else:
+                            self.collapse_ai_chat()
                         return
                     return
 
@@ -6652,6 +7195,9 @@ class NotchWidget(QWidget):
                         self.start_notch_reminder_creation()
                         return
                 else:
+                    if self.game_btn_rect.contains(pos):
+                        self.set_gaming_mode(source="manual")
+                        return
                     if hasattr(self, "time_box_rect") and self.time_box_rect.isValid() and self.time_box_rect.contains(pos):
                         self.toggle_calendar_in_notch()
                         return
@@ -6660,6 +7206,12 @@ class NotchWidget(QWidget):
                         return
                     if self.bucket_btn_rect.contains(pos):
                         self.toggle_bucket_in_notch()
+                        return
+                    if self.capture_btn_rect.contains(pos):
+                        self.start_quick_screen_capture()
+                        return
+                    if self.drop_btn_rect.contains(pos):
+                        self.show_ticky_drop_in_notch(import_bucket=False)
                         return
                     if self.task_play_rect.contains(pos):
                         self.on_play_task_clicked()
@@ -6826,8 +7378,17 @@ class NotchWidget(QWidget):
         if getattr(self, "dictation_in_notch", False):
             eyes_opacity = 0.0
             time_opacity = 0.0
+        elif getattr(self, "hello_peek_active", False):
+            eyes_opacity = 1.0
+            time_opacity = 0.0
+        elif getattr(self, "status_toast_active", False):
+            eyes_opacity = 1.0
+            time_opacity = 0.0
         elif getattr(self, "time_peek_active", False):
             eyes_opacity = 1.0
+            time_opacity = 0.0
+        elif getattr(self, "voice_answer_in_notch", False):
+            eyes_opacity = 0.0
             time_opacity = 0.0
         elif getattr(self, "ai_chat_in_notch", False):
             eyes_opacity = 1.0
@@ -6846,6 +7407,11 @@ class NotchWidget(QWidget):
             time_opacity = 0.0
 
         accent_color = QColor(theme.ACCENT_COLOR)
+
+        if getattr(self, "gaming_mode_active", False):
+            self.draw_gaming_mini_hud(painter, w, h, accent_color)
+            painter.restore()
+            return
 
         # Voice dictation listening HUD (waveform + cancel)
         if getattr(self, "dictation_in_notch", False):
@@ -6868,8 +7434,13 @@ class NotchWidget(QWidget):
             painter.restore()
             return
 
+        # Ticky Drop Stage HUD
+        if getattr(self, "ticky_drop_in_notch", False):
+            painter.restore()
+            return
+
         # 1. Render Live Typewriter Text OR Cute Square Eyes (with silky smooth crossfade)
-        if eyes_opacity > 0.001:
+        if not getattr(self, "voice_answer_in_notch", False) and eyes_opacity > 0.001:
             eyes_blend = max(0.0, 1.0 - self.typing_blend) * eyes_opacity
             text_blend = self.typing_blend * eyes_opacity
 
@@ -6970,6 +7541,14 @@ class NotchWidget(QWidget):
                             painter.setBrush(QBrush(glint_col))
                             painter.drawEllipse(QPointF(gx, gy), glint_r * (1.0 - 0.2 * self.current_half_closed), glint_r * (1.0 - 0.2 * self.current_half_closed))
 
+            # Draw Startup "Hello" Peek (slow Freehand cursive reveal)
+            if self.hello_opacity > 0.005 and eyes_opacity > 0.5:
+                self.draw_ground_hello_peek(painter, w, h, self.hello_opacity * eyes_opacity * (1.0 - self.typing_blend), accent_color)
+
+            # Draw Bluetooth / Charger Status Toast Notification
+            if self.status_toast_val > 0.005 and eyes_opacity > 0.5:
+                self.draw_status_toast(painter, w, h, self.status_toast_val * eyes_opacity * (1.0 - self.typing_blend), accent_color)
+
             # Draw Ground Time Peek (rolling down from top)
             if self.time_peek_val > 0.005 and eyes_opacity > 0.5:
                 self.draw_ground_time_peek(painter, w, h, self.time_peek_val * eyes_opacity * (1.0 - self.typing_blend), accent_color)
@@ -6993,32 +7572,33 @@ class NotchWidget(QWidget):
             close_rect = QRectF(close_x, close_y, close_size, close_size)
             self.notch_ai_close_rect = QRect(int(close_x - 3), int(close_y - 3), int(close_size + 6), int(close_size + 6))
 
-            # AI Provider & LLM Mode Text placed to the right of the Left Eyes
-            provider_name = config.load_ai_provider("Gemini").strip()
-            model_name = config.load_ai_model("gemini-1.5-flash").strip()
+            # AI Provider & LLM Mode Text is hidden in the compact voice-answer state.
+            if not getattr(self, "voice_answer_in_notch", False):
+                provider_name = config.load_ai_provider("Gemini").strip()
+                model_name = config.load_ai_model("gemini-1.5-flash").strip()
 
-            text_x = 78.0
-            max_text_w = max(80.0, close_x - text_x - 12.0)
+                text_x = 78.0
+                max_text_w = max(80.0, close_x - text_x - 12.0)
 
-            # 1. AI Provider (Title)
-            font_provider = QFont()
-            font_provider.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
-            font_provider.setPointSize(9.5)
-            font_provider.setWeight(QFont.Weight.Bold)
-            painter.setFont(font_provider)
-            painter.setPen(QColor(theme.TEXT_PRIMARY))
-            painter.drawText(QRectF(text_x, 3.0, max_text_w, 16.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, provider_name)
+                # 1. AI Provider (Title)
+                font_provider = QFont()
+                font_provider.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
+                font_provider.setPointSize(9.5)
+                font_provider.setWeight(QFont.Weight.Bold)
+                painter.setFont(font_provider)
+                painter.setPen(QColor(theme.TEXT_PRIMARY))
+                painter.drawText(QRectF(text_x, 3.0, max_text_w, 16.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, provider_name)
 
-            # 2. LLM Mode (Subtitle below provider)
-            font_model = QFont()
-            font_model.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
-            font_model.setPointSize(7.8)
-            font_model.setWeight(QFont.Weight.Medium)
-            painter.setFont(font_model)
-            fm_model = QFontMetrics(font_model)
-            elided_model = fm_model.elidedText(model_name, Qt.TextElideMode.ElideRight, int(max_text_w))
-            painter.setPen(QColor(theme.TEXT_SECONDARY))
-            painter.drawText(QRectF(text_x, 19.0, max_text_w, 14.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_model)
+                # 2. LLM Mode (Subtitle below provider)
+                font_model = QFont()
+                font_model.setFamilies([font_family, "Segoe UI", "Arial", "sans-serif"])
+                font_model.setPointSize(7.8)
+                font_model.setWeight(QFont.Weight.Medium)
+                painter.setFont(font_model)
+                fm_model = QFontMetrics(font_model)
+                elided_model = fm_model.elidedText(model_name, Qt.TextElideMode.ElideRight, int(max_text_w))
+                painter.setPen(QColor(theme.TEXT_SECONDARY))
+                painter.drawText(QRectF(text_x, 19.0, max_text_w, 14.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_model)
 
             # 3. Top-Right Close Button [✕]
             if self.hover_ai_close:
@@ -7045,7 +7625,7 @@ class NotchWidget(QWidget):
             self.draw_expanded_header(painter, w, h, time_opacity, accent_color)
 
         # 3. Render Media Player Controls once expanded (beside the timer row when both are open)
-        if getattr(self, "media_in_notch", False) and not getattr(self, "time_peek_active", False):
+        if getattr(self, "media_in_notch", False) and not getattr(self, "time_peek_active", False) and not getattr(self, "hello_peek_active", False) and not getattr(self, "status_toast_active", False):
             left_x = self._media_row_left_x if (media_shares_row and self._media_row_left_x > 0) else None
             if left_x is None:
                 self._media_row_left_x = 0.0
@@ -7097,6 +7677,328 @@ class NotchWidget(QWidget):
                 cur_x += dw + dot_gap
         else:
             self.page_dot_rects = []
+
+    def set_idle_typing_echo_enabled(self, enabled: bool):
+        """Toggle global keystroke typewriter echo in the idle notch."""
+        enabled = bool(enabled)
+        config.save_idle_typing_echo_enabled(enabled)
+        self.idle_typing_echo_enabled = enabled
+        if not enabled:
+            self.is_typing = False
+            self.typed_text = ""
+            self.typing_blend = 0.0
+            self.key_states.clear()
+            self.key_down_time.clear()
+            self.update()
+
+    def _on_fullscreen_game_changed(self, is_fullscreen: bool):
+        self.gaming_mode_auto_active = bool(is_fullscreen)
+        self.refresh_gaming_mode_state()
+
+    def set_gaming_mode(self, enabled=None, source: str = "manual"):
+        """Toggle or explicitly set manual Gaming Mode, then re-evaluate active state."""
+        if enabled is None:
+            new_val = not bool(self.gaming_mode_manual)
+        else:
+            new_val = bool(enabled)
+        self.gaming_mode_manual = new_val
+        if source == "manual":
+            config.save_gaming_mode_enabled(new_val)
+        self.refresh_gaming_mode_state()
+
+    def refresh_gaming_mode_state(self):
+        """Enter, update style of, or exit Gaming Mode cleanly."""
+        auto_enabled = config.load_gaming_mode_auto(True)
+        should_be_active = bool(self.gaming_mode_manual or (auto_enabled and self.gaming_mode_auto_active))
+        prev_active = bool(self.gaming_mode_active)
+
+        if should_be_active == prev_active:
+            if should_be_active:
+                self._apply_gaming_mode_presentation()
+            return
+
+        if should_be_active:
+            self._pre_game_snapshot = self._snapshot_current_state()
+            self.cancel_idle_animations()
+            self.idle_cycle_timer.stop()
+            self.unhover_collapse_timer.stop()
+            self._clear_stage_overlays_for_peek()
+
+            if hasattr(self, "voice_command_service") and self.voice_command_service:
+                self.voice_command_service.set_external_mic_busy(True)
+
+            if config.load_gaming_mode_pre_boost(False):
+                import threading
+                from utils.memreduct import trigger_memreduct_clean
+                threading.Thread(target=trigger_memreduct_clean, daemon=True).start()
+
+            self.gaming_mode_active = True
+            self._apply_gaming_mode_presentation()
+            self.gaming_mode_changed.emit(True)
+        else:
+            self.gaming_mode_active = False
+            self._stop_gaming_hud_worker()
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            set_click_through(int(self.winId()), False)
+
+            self.eye_timer.setInterval(16)
+            self.eye_timer.start()
+            self.idle_cycle_timer.start()
+            if hasattr(self, "voice_command_service") and self.voice_command_service:
+                self.voice_command_service.set_external_mic_busy(False)
+
+            snap = self._pre_game_snapshot
+            self._pre_game_snapshot = None
+            self._restore_state_snapshot(snap)
+            self.gaming_mode_changed.emit(False)
+
+    def _start_gaming_hud_worker(self):
+        if self._gaming_hud_worker is None:
+            from utils.hardware_service import HardwareWorker
+            self._gaming_hud_worker = HardwareWorker(poll_interval_ms=1500, parent=self)
+            self._gaming_hud_worker.stats_updated.connect(self._on_gaming_hud_stats)
+            self._gaming_hud_worker.start()
+        self._gaming_hud_worker.resume()
+
+    def _stop_gaming_hud_worker(self):
+        if self._gaming_hud_worker is not None:
+            self._gaming_hud_worker.stop()
+            self._gaming_hud_worker.wait(500)
+            self._gaming_hud_worker = None
+
+    def _on_gaming_hud_stats(self, data: dict):
+        if not isinstance(data, dict) or not getattr(self, "gaming_mode_active", False):
+            return
+        cpu = data.get("cpu", {}).get("percent")
+        gpu = data.get("gpu", {}).get("percent")
+        ram = data.get("memory", {}).get("percent")
+        self.gaming_hud_stats = {
+            "cpu": f"{int(round(cpu))}%" if cpu is not None else "--",
+            "gpu": f"{int(round(gpu))}%" if gpu is not None else "--",
+            "ram": f"{int(round(ram))}%" if ram is not None else "--",
+        }
+        self.update()
+
+    def _apply_gaming_mode_presentation(self):
+        style = config.load_gaming_mode_style("silent")
+        self.eye_timer.stop()
+        if style == "mini_hud":
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            set_click_through(int(self.winId()), True)
+            if not self.isVisible():
+                self.show()
+            self.wake_to_opaque(duration=0)
+            self.resize(248, 28)
+            self.reposition_notch()
+            self._start_gaming_hud_worker()
+            self.update()
+        else:
+            self._stop_gaming_hud_worker()
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            set_click_through(int(self.winId()), False)
+            self.hide()
+
+    def draw_gaming_mini_hud(self, painter, w, h, accent_color):
+        """Draws a minimal click-through gaming strip: Clock | CPU | GPU | RAM."""
+        painter.save()
+        now = QDateTime.currentDateTime()
+        time_str = self.clock_time_string(now, config.load_use_24h(True), False)
+        stats = getattr(self, "gaming_hud_stats", {}) or {}
+        text = f"{time_str}   CPU {stats.get('cpu', '--')}   GPU {stats.get('gpu', '--')}   RAM {stats.get('ram', '--')}"
+
+        font = QFont(config.load_font_family("DM Sans"))
+        font.setPointSizeF(8.6)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        col = QColor(theme.TEXT_PRIMARY)
+        col.setAlpha(235)
+        painter.setPen(col)
+        painter.drawText(QRectF(8.0, 0.0, w - 16.0, h), Qt.AlignmentFlag.AlignCenter, text)
+        painter.restore()
+
+    def draw_status_toast(self, painter, w, h, opacity, accent_color):
+        """Draws Bluetooth device connection + battery or Laptop Charging toast in the notch."""
+        data = getattr(self, "status_toast_data", None)
+        if opacity <= 0.001 or not isinstance(data, dict):
+            return
+
+        kind = data.get("kind", "bluetooth")
+        title = str(data.get("title") or ("Charging" if kind == "charger" else "Bluetooth"))
+        battery = data.get("battery", None)
+
+        slide_y = (1.0 - self.status_toast_val) * 7.0
+        cy = (h / 2.0) + slide_y
+
+        painter.save()
+
+        # 1. Left circular icon badge (Bluetooth symbol or Charger lightning)
+        badge_d = 24.0
+        badge_x = 10.0
+        badge_y = cy - badge_d / 2.0
+        badge_cx = badge_x + badge_d / 2.0
+        badge_cy = cy
+
+        if kind == "charger":
+            badge_col = QColor(34, 197, 94, int(44 * opacity))
+            icon_col = QColor(74, 222, 128, int(250 * opacity))
+        else:
+            badge_col = QColor(56, 189, 248, int(42 * opacity))
+            icon_col = QColor(56, 189, 248, int(250 * opacity))
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(badge_col))
+        painter.drawEllipse(QRectF(badge_x, badge_y, badge_d, badge_d))
+
+        if kind == "capture":
+            cap_svg = SCREEN_CAPTURE_SVG.replace("COLOR_PLACEHOLDER", icon_col.name())
+            r_cap = QSvgRenderer(QByteArray(cap_svg.encode("utf-8")))
+            r_cap.render(painter, QRectF(badge_cx - 7.5, badge_cy - 7.5, 15.0, 15.0))
+        elif kind == "charger":
+            bolt = QPainterPath()
+            bolt.moveTo(badge_cx + 1.4, badge_cy - 6.2)
+            bolt.lineTo(badge_cx - 3.8, badge_cy + 0.6)
+            bolt.lineTo(badge_cx - 0.2, badge_cy + 0.6)
+            bolt.lineTo(badge_cx - 1.4, badge_cy + 6.2)
+            bolt.lineTo(badge_cx + 3.8, badge_cy - 0.6)
+            bolt.lineTo(badge_cx + 0.2, badge_cy - 0.6)
+            bolt.closeSubpath()
+            painter.setBrush(QBrush(icon_col))
+            painter.drawPath(bolt)
+        else:
+            bt = QPainterPath()
+            bt.moveTo(badge_cx - 0.4, badge_cy - 5.6)
+            bt.lineTo(badge_cx - 0.4, badge_cy + 5.6)
+            bt.lineTo(badge_cx + 3.4, badge_cy + 2.4)
+            bt.lineTo(badge_cx - 3.4, badge_cy - 2.4)
+            bt.moveTo(badge_cx - 3.4, badge_cy + 2.4)
+            bt.lineTo(badge_cx + 3.4, badge_cy - 2.4)
+            bt.lineTo(badge_cx - 0.4, badge_cy - 5.6)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            pen_bt = QPen(icon_col, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen_bt)
+            painter.drawPath(bt)
+
+        # 2. Right battery / charging capsule (with actual % drawn inside)
+        has_bat_capsule = (battery is not None) or (kind == "charger")
+        cap_w = 40.0
+        cap_h = 18.0
+        nub_w = 2.4
+        nub_h = 7.0
+        right_edge = w - 11.0
+
+        if has_bat_capsule:
+            cap_x = right_edge - nub_w - cap_w
+            cap_y = cy - cap_h / 2.0
+            cap_rect = QRectF(cap_x, cap_y, cap_w, cap_h)
+
+            track_col = QColor(255, 255, 255, int(24 * opacity))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(track_col))
+            painter.drawRoundedRect(cap_rect, 5.0, 5.0)
+
+            pct_val = max(0, min(100, int(battery))) if battery is not None else 100
+            if kind == "charger" or pct_val >= 50:
+                fill_col = QColor(34, 197, 94, int(215 * opacity))
+            elif pct_val >= 21:
+                fill_col = QColor(245, 158, 11, int(215 * opacity))
+            else:
+                fill_col = QColor(239, 68, 68, int(225 * opacity))
+
+            fill_pad = 1.6
+            inner_w = max(0.0, (cap_w - fill_pad * 2.0) * (pct_val / 100.0))
+            if inner_w > 0.5:
+                painter.save()
+                clip_path = QPainterPath()
+                clip_path.addRoundedRect(QRectF(cap_x + fill_pad, cap_y + fill_pad, cap_w - fill_pad * 2.0, cap_h - fill_pad * 2.0), 3.6, 3.6)
+                painter.setClipPath(clip_path)
+                painter.setBrush(QBrush(fill_col))
+                painter.drawRect(QRectF(cap_x + fill_pad, cap_y + fill_pad, inner_w, cap_h - fill_pad * 2.0))
+                painter.restore()
+
+            rim_col = QColor(255, 255, 255, int(135 * opacity))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(rim_col, 1.05))
+            painter.drawRoundedRect(cap_rect, 5.0, 5.0)
+
+            nub_rect = QRectF(cap_x + cap_w + 0.6, cy - nub_h / 2.0, nub_w, nub_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 255, 255, int(150 * opacity))))
+            painter.drawRoundedRect(nub_rect, 1.1, 1.1)
+
+            pct_label = f"{pct_val}%" if battery is not None else "AC"
+            bat_font = QFont(config.load_font_family("DM Sans"))
+            bat_font.setPointSizeF(7.6)
+            bat_font.setWeight(QFont.Weight.Bold)
+            painter.setFont(bat_font)
+            # Crisp dark shadow pass keeps digits readable over both light green fill and dark track
+            painter.setPen(QColor(0, 0, 0, int(185 * opacity)))
+            painter.drawText(QRectF(cap_x, cap_y + 0.6, cap_w, cap_h), Qt.AlignmentFlag.AlignCenter, pct_label)
+            painter.setPen(QColor(255, 255, 255, int(250 * opacity)))
+            painter.drawText(cap_rect, Qt.AlignmentFlag.AlignCenter, pct_label)
+            text_right_limit = cap_x - 10.0
+        else:
+            # Connected status dot if device doesn't publish battery telemetry
+            dot_col = QColor(52, 211, 153, int(235 * opacity))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(dot_col))
+            painter.drawEllipse(QPointF(right_edge - 6.0, cy), 4.0, 4.0)
+            text_right_limit = right_edge - 18.0
+
+        # 3. Center Title (Device Name or "Charging")
+        text_left = badge_x + badge_d + 10.0
+        avail_w = max(40.0, text_right_limit - text_left)
+        title_font = QFont(config.load_font_family("DM Sans"))
+        title_font.setPointSizeF(9.8)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        fm = QFontMetricsF(title_font)
+        elided_title = fm.elidedText(title, Qt.TextElideMode.ElideRight, avail_w)
+
+        title_col = QColor(theme.TEXT_PRIMARY)
+        title_col.setAlpha(int(245 * opacity))
+        painter.setFont(title_font)
+        painter.setPen(title_col)
+        painter.drawText(QRectF(text_left, cy - 11.0, avail_w, 22.0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided_title)
+
+        painter.restore()
+
+    def draw_ground_hello_peek(self, painter, w, h, opacity, accent_color):
+        """Draws the slow Freehand 'Hello' greeting inside the idle notch after startup."""
+        if opacity <= 0.001:
+            return
+
+        font = QFont(self._get_hello_font_family())
+        font.setPointSizeF(22.0)
+        font.setWeight(QFont.Weight.Normal)
+        font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+
+        fm = QFontMetricsF(font)
+        greeting = "Hello"
+        tb = fm.tightBoundingRect(greeting)
+        baseline_x = (w - tb.width()) / 2.0 - tb.x()
+        baseline_y = (h / 2.0) - (tb.y() + tb.height() / 2.0) + self.hello_y_offset
+
+        text_left = baseline_x + tb.x() - 2.0
+        text_span = max(24.0, tb.width() + 4.0)
+        feather = 18.0
+        reveal_pos = max(0.0, min(1.0, self.hello_reveal))
+        lead_x = text_left + (text_span + feather * 2.0) * reveal_pos - feather
+
+        grad = QLinearGradient(lead_x - feather, 0.0, lead_x + feather, 0.0)
+        text_col = QColor(theme.TEXT_PRIMARY)
+        text_col.setAlpha(int(248 * opacity))
+        edge_col = QColor(accent_color)
+        edge_col.setAlpha(int(180 * opacity))
+        clear_col = QColor(theme.TEXT_PRIMARY)
+        clear_col.setAlpha(0)
+        grad.setColorAt(0.0, text_col)
+        grad.setColorAt(0.55, edge_col)
+        grad.setColorAt(1.0, clear_col)
+
+        painter.save()
+        painter.setFont(font)
+        painter.setPen(QPen(QBrush(grad), 1.0))
+        painter.drawText(QPointF(baseline_x, baseline_y), greeting)
+        painter.restore()
 
     def draw_ground_time_peek(self, painter, w, h, opacity, accent_color):
         """Draws the scrolling time and date peek in ground stage (spacious 200x38 notch)."""
@@ -7211,6 +8113,27 @@ class NotchWidget(QWidget):
 
         painter.restore()
 
+    def _draw_header_circle_icon(self, painter, x, y, size, svg_template, hovered, active, opacity, accent_color):
+        """Render a circular header action button with a crisp centered SVG glyph."""
+        rect = QRectF(x, y, size, size)
+        if hovered or active:
+            bg = QColor(accent_color)
+            bg.setAlphaF(opacity if hovered else 0.78 * opacity)
+        else:
+            bg = QColor(255, 255, 255, int(26 * opacity))
+        painter.setBrush(QBrush(bg))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(rect)
+
+        icon_size = 20.0
+        icon_rect = QRectF(x + (size - icon_size) / 2.0, y + (size - icon_size) / 2.0, icon_size, icon_size)
+        colored_svg = svg_template.replace("COLOR_PLACEHOLDER", "#FFFFFF")
+        renderer = QSvgRenderer(QByteArray(colored_svg.encode("utf-8")))
+        painter.save()
+        painter.setOpacity(opacity)
+        renderer.render(painter, icon_rect)
+        painter.restore()
+
     def draw_expanded_header(self, painter, w, h, opacity, accent_color):
         """
         Draw the expanded notch header:
@@ -7220,8 +8143,11 @@ class NotchWidget(QWidget):
             [Time + Date Box] [Task Card (Checkbox + Text + Start Task Button)] [Add Button / Capsule]
         """
         font_family = config.load_font_family("DM Sans")
-        # Only the dashboard branch below re-arms it, so every other mode drops the hitbox.
+        # Only the dashboard branch below re-arms these, so every other mode drops the hitboxes.
         self.bucket_btn_rect = QRect()
+        self.game_btn_rect = QRect()
+        self.capture_btn_rect = QRect()
+        self.drop_btn_rect = QRect()
 
         spec = self.clock_style_spec()
         font_time, font_date = self.make_clock_fonts(10, 8)
@@ -8026,11 +8952,16 @@ class NotchWidget(QWidget):
 
             if getattr(self, "notch_page", 0) == 0:
                 has_task = bool(self.current_random_task)
+                dash_active = self._dashboard_page_active()
+                icon_gap = 8.0
+                dash_left_w = (add_btn_size + icon_gap) if dash_active else 0.0
+                dash_right_w = ((icon_gap + add_btn_size) * 3) if dash_active else 0.0
+
                 if has_task:
                     display_task = self.current_random_task
                     painter.setFont(font_task)
                     fm_task = painter.fontMetrics()
-                    max_task_text_w = 220.0
+                    max_task_text_w = 170.0 if dash_active else 220.0
                     elided_task = fm_task.elidedText(display_task, Qt.TextElideMode.ElideRight, int(max_task_text_w))
                     w_task_text = float(fm_task.horizontalAdvance(elided_task))
 
@@ -8042,22 +8973,37 @@ class NotchWidget(QWidget):
 
                     task_card_w = card_pad_h + cb_size + cb_gap + w_task_text + play_gap + play_size + card_pad_h
                     task_card_h = 36.0
-                    total_content_w_normal = time_box_w + gap_elements + task_card_w + gap_elements + add_btn_size
+                    total_content_w_normal = dash_left_w + time_box_w + gap_elements + task_card_w + gap_elements + add_btn_size + dash_right_w
                 else:
                     task_card_w = 0.0
                     task_card_h = 36.0
-                    total_content_w_normal = time_box_w + gap_elements + add_btn_size
+                    total_content_w_normal = dash_left_w + time_box_w + gap_elements + add_btn_size + dash_right_w
 
-                total_content_w_add = time_box_w + 14.0 + capsule_w
+                total_content_w_add = dash_left_w + time_box_w + 14.0 + capsule_w
                 p = self._add_expand_progress
                 curr_total_content_w = (1.0 - p) * total_content_w_normal + p * total_content_w_add
 
                 start_x = max(margin_x, (w - curr_total_content_w) / 2.0)
 
                 # -------------------------------------------------------------
+                # 0. Gaming Mode Quick Button (beside Time in Dashboard header)
+                # -------------------------------------------------------------
+                if dash_active and p < 0.99:
+                    game_x = start_x
+                    game_y = top_cy - (add_btn_size / 2.0)
+                    if not self.add_expanded:
+                        self.game_btn_rect = QRect(int(game_x - 2), int(game_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                    game_active_flag = bool(getattr(self, "gaming_mode_active", False) or getattr(self, "gaming_mode_manual", False))
+                    self._draw_header_circle_icon(
+                        painter, game_x, game_y, add_btn_size,
+                        GAME_MODE_SVG, self.hover_game_btn, game_active_flag,
+                        opacity * max(0.0, 1.0 - p * 1.5), accent_color,
+                    )
+
+                # -------------------------------------------------------------
                 # 1. Time + Date Block
                 # -------------------------------------------------------------
-                time_box_x = start_x
+                time_box_x = start_x + dash_left_w
                 time_box_y = top_cy - (time_box_h / 2.0)
                 time_box_rect = QRectF(time_box_x, time_box_y, time_box_w, time_box_h)
                 self.time_box_rect = QRect(int(time_box_x), int(time_box_y), int(time_box_w), int(time_box_h))
@@ -8218,31 +9164,17 @@ class NotchWidget(QWidget):
                     painter.drawLine(QPointF(ac_x - p_len, ac_y), QPointF(ac_x + p_len, ac_y))
                     painter.drawLine(QPointF(ac_x, ac_y - p_len), QPointF(ac_x, ac_y + p_len))
 
-                    # Bucket button sits beside the add button and belongs to the dashboard page alone.
-                    if self._dashboard_page_active():
-                        bucket_x = add_btn_x + add_btn_size + gap_elements
+                    # Bucket and Quick Screen Capture buttons sit beside Add on the dashboard header.
+                    if dash_active:
+                        bucket_x = add_btn_x + add_btn_size + icon_gap
                         bucket_y = top_cy - (add_btn_size / 2.0)
-                        bucket_rect = QRectF(bucket_x, bucket_y, add_btn_size, add_btn_size)
                         self.bucket_btn_rect = QRect(int(bucket_x - 2), int(bucket_y - 2),
                                                      int(add_btn_size + 4), int(add_btn_size + 4))
-                        if self.hover_bucket_btn:
-                            bucket_bg = QColor(accent_color)
-                            bucket_bg.setAlphaF(norm_opacity)
-                        else:
-                            bucket_bg = QColor(255, 255, 255, int(26 * norm_opacity))
-                        painter.setBrush(QBrush(bucket_bg))
-                        painter.setPen(Qt.PenStyle.NoPen)
-                        painter.drawEllipse(bucket_rect)
-
-                        bucket_icon_size = 15.0
-                        bucket_icon_rect = QRectF(bucket_x + (add_btn_size - bucket_icon_size) / 2.0,
-                                                  bucket_y + (add_btn_size - bucket_icon_size) / 2.0,
-                                                  bucket_icon_size, bucket_icon_size)
-                        bucket_svg = BUCKET_SVG.replace("COLOR_PLACEHOLDER", "#FFFFFF")
-                        renderer = QSvgRenderer(QByteArray(bucket_svg.encode("utf-8")))
-                        painter.setOpacity(norm_opacity)
-                        renderer.render(painter, bucket_icon_rect)
-                        painter.setOpacity(1.0)
+                        self._draw_header_circle_icon(
+                            painter, bucket_x, bucket_y, add_btn_size,
+                            BUCKET_SVG, self.hover_bucket_btn, False,
+                            norm_opacity, accent_color,
+                        )
 
                         # Small accent badge dot when bucket contains items
                         try:
@@ -8254,6 +9186,26 @@ class NotchWidget(QWidget):
                                 painter.drawEllipse(dot_rect)
                         except Exception:
                             pass
+
+                        capture_x = bucket_x + add_btn_size + icon_gap
+                        capture_y = bucket_y
+                        self.capture_btn_rect = QRect(int(capture_x - 2), int(capture_y - 2),
+                                                      int(add_btn_size + 4), int(add_btn_size + 4))
+                        self._draw_header_circle_icon(
+                            painter, capture_x, capture_y, add_btn_size,
+                            SCREEN_CAPTURE_SVG, self.hover_capture_btn, False,
+                            norm_opacity, accent_color,
+                        )
+
+                        drop_x = capture_x + add_btn_size + icon_gap
+                        drop_y = bucket_y
+                        self.drop_btn_rect = QRect(int(drop_x - 2), int(drop_y - 2),
+                                                   int(add_btn_size + 4), int(add_btn_size + 4))
+                        self._draw_header_circle_icon(
+                            painter, drop_x, drop_y, add_btn_size,
+                            TICKY_DROP_SVG, self.hover_drop_btn, False,
+                            norm_opacity, accent_color,
+                        )
                 else:
                     self.task_card_rect = QRect()
                     self.task_cb_rect = QRect()

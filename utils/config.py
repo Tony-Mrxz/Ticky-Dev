@@ -269,6 +269,45 @@ def save_local_llm_url(provider, url):
     urls[provider] = (url or "").strip().rstrip("/")
     save_config({"local_llm_urls": urls})
 
+# --- Screen-aware answers -------------------------------------------------
+# Screen capture is always on demand; these only tune the optional attachment.
+
+def load_screen_awareness_enabled(default_value=True):
+    """Whether on-demand screen attachments are allowed in AI chats."""
+    return bool(load_config().get("screen_awareness_enabled", default_value))
+
+
+def save_screen_awareness_enabled(value):
+    save_config({"screen_awareness_enabled": bool(value)})
+
+
+def load_screen_max_width(default_value=960):
+    """Maximum screenshot width. Smaller = cheaper on low-end CPUs."""
+    try:
+        return max(640, int(load_config().get("screen_max_width", default_value)))
+    except (TypeError, ValueError):
+        return default_value
+
+
+def save_screen_max_width(value):
+    save_config({"screen_max_width": int(value)})
+
+
+def load_screen_blocklist(default_value=None):
+    """Window titles/apps that must never be captured."""
+    if default_value is None:
+        default_value = [
+            "password", "keepass", "bitwarden", "1password",
+            "credential", "vault", "bank",
+        ]
+    saved = load_config().get("screen_blocklist", None)
+    return saved if isinstance(saved, list) else list(default_value)
+
+
+def save_screen_blocklist(values):
+    save_config({"screen_blocklist": [str(v).lower() for v in (values or [])]})
+
+
 def load_mic_device_id(default_value=""):
     """Load preferred microphone device id for voice dictation (empty = system default)."""
     return load_config().get("mic_device_id", default_value)
@@ -278,7 +317,7 @@ def save_mic_device_id(value):
     save_config({"mic_device_id": value})
 
 def load_shortcuts(default_shortcuts=None):
-    """Load keyboard shortcuts mapping. Default includes Alt+T, Alt+Q, Alt+D, Alt+W, and Alt+V."""
+    """Load keyboard shortcuts mapping. Default includes Alt+T, Alt+Q, Alt+D, Alt+W, Alt+V, and Alt+G."""
     if default_shortcuts is None:
         default_shortcuts = {
             "toggle_window": "Alt+T",
@@ -286,6 +325,7 @@ def load_shortcuts(default_shortcuts=None):
             "voice_dictation": "Alt+D",
             "app_search": "Alt+W",
             "voice_command": "Alt+V",
+            "gaming_mode": "Alt+G",
         }
     data = load_config()
     saved = data.get("shortcuts", {})
@@ -468,6 +508,78 @@ def load_voice_wake_word_enabled(default_value=True):
 def save_voice_wake_word_enabled(value: bool):
     """Save whether hands-free 'Ticky ...' wake-word listening is active in the background."""
     save_config({"voice_wake_word_enabled": bool(value)})
+
+
+def load_gaming_mode_enabled(default_value=False):
+    """Load manual Gaming Mode override state."""
+    return bool(load_config().get("gaming_mode_enabled", default_value))
+
+
+def save_gaming_mode_enabled(value: bool):
+    """Save manual Gaming Mode override state."""
+    save_config({"gaming_mode_enabled": bool(value)})
+
+
+def load_gaming_mode_auto(default_value=True):
+    """Load whether fullscreen games automatically trigger Gaming Mode."""
+    return bool(load_config().get("gaming_mode_auto", default_value))
+
+
+def save_gaming_mode_auto(value: bool):
+    """Save whether fullscreen games automatically trigger Gaming Mode."""
+    save_config({"gaming_mode_auto": bool(value)})
+
+
+def load_gaming_mode_style(default_value="silent"):
+    """Load Gaming Mode display style: 'silent' or 'mini_hud'."""
+    val = str(load_config().get("gaming_mode_style", default_value) or default_value).strip().lower()
+    return val if val in ("silent", "mini_hud") else "silent"
+
+
+def save_gaming_mode_style(value: str):
+    """Save Gaming Mode display style ('silent' or 'mini_hud')."""
+    val = value if value in ("silent", "mini_hud") else "silent"
+    save_config({"gaming_mode_style": val})
+
+
+def load_gaming_mode_pre_boost(default_value=False):
+    """Load whether entering Gaming Mode triggers Mem Reduct RAM cleanup."""
+    return bool(load_config().get("gaming_mode_pre_boost", default_value))
+
+
+def save_gaming_mode_pre_boost(value: bool):
+    """Save whether entering Gaming Mode triggers Mem Reduct RAM cleanup."""
+    save_config({"gaming_mode_pre_boost": bool(value)})
+
+
+def load_idle_typing_echo_enabled(default_value=True):
+    """Load whether typing echoes characters into the idle notch."""
+    return bool(load_config().get("idle_typing_echo_enabled", default_value))
+
+
+def save_idle_typing_echo_enabled(value: bool):
+    """Save whether typing echoes characters into the idle notch."""
+    save_config({"idle_typing_echo_enabled": bool(value)})
+
+
+def load_startup_hello_enabled(default_value=True):
+    """Load whether Ticky plays the Freehand 'Hello' greeting after startup."""
+    return bool(load_config().get("startup_hello_enabled", default_value))
+
+
+def save_startup_hello_enabled(value: bool):
+    """Save whether Ticky plays the Freehand 'Hello' greeting after startup."""
+    save_config({"startup_hello_enabled": bool(value)})
+
+
+def load_device_notifications_enabled(default_value=True):
+    """Load whether Bluetooth and Charger notifications appear in the notch."""
+    return bool(load_config().get("device_notifications_enabled", default_value))
+
+
+def save_device_notifications_enabled(value: bool):
+    """Save whether Bluetooth and Charger notifications appear in the notch."""
+    save_config({"device_notifications_enabled": bool(value)})
 
 
 

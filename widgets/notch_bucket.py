@@ -84,6 +84,16 @@ CLOSE_SVG = (
     '</svg>'
 )
 
+DROP_SHARE_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="13" height="13" fill="none" '
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" '
+    'viewBox="0 0 24 24">'
+    '<path d="M12 3v12"></path>'
+    '<polyline points="7 8 12 3 17 8"></polyline>'
+    '<path d="M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"></path>'
+    '</svg>'
+)
+
 FILE_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" fill="none" '
     'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" '
@@ -479,6 +489,7 @@ class NotchBucketWidget(QWidget):
     """
     item_activated = Signal(str)
     dragging_changed = Signal(bool)
+    ticky_drop_requested = Signal()
 
     def __init__(self, notch_widget, parent=None):
         super().__init__(parent)
@@ -550,6 +561,30 @@ class NotchBucketWidget(QWidget):
         head_row.addStretch(1)
 
         # Header Action Buttons
+        self.btn_ticky_drop = QToolButton(self)
+        self.btn_ticky_drop.setFixedHeight(22)
+        self.btn_ticky_drop.setIcon(QIcon(_render_svg_pixmap(DROP_SHARE_SVG, self._accent, 15)))
+        self.btn_ticky_drop.setIconSize(QSize(15, 15))
+        self.btn_ticky_drop.setText(" Ticky Drop")
+        self.btn_ticky_drop.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_ticky_drop.setToolTip("Open Ticky Drop (QR transfer to/from phone over Wi-Fi)")
+        self.btn_ticky_drop.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ticky_drop.setStyleSheet(f"""
+            QToolButton {{
+                background: rgba(56, 189, 248, 0.14);
+                border: 1px solid rgba(56, 189, 248, 0.38);
+                border-radius: 7px;
+                color: #E0F2FE;
+                font-family: '{self._font}', 'Segoe UI', sans-serif;
+                font-size: 9px;
+                font-weight: 700;
+                padding: 0 7px;
+            }}
+            QToolButton:hover {{ background: rgba(56, 189, 248, 0.28); color: #FFFFFF; }}
+        """)
+        self.btn_ticky_drop.clicked.connect(self.ticky_drop_requested.emit)
+        head_row.addWidget(self.btn_ticky_drop)
+
         self.btn_folder = QToolButton(self)
         self.btn_folder.setFixedSize(22, 22)
         self.btn_folder.setIcon(QIcon(_render_svg_pixmap(FOLDER_SVG, "#FFFFFF", 12)))

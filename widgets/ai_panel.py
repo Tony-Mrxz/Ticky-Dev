@@ -12,6 +12,8 @@ from PySide6.QtGui import QPainter, QColor, QFont, QPen, QCursor, QPixmap, QIcon
 from PySide6.QtSvg import QSvgRenderer
 
 from utils import config
+from utils.ai_vision import ChatWorker
+from utils.screen_context import attachment_for_prompt, ScreenCaptureError
 from styles import theme
 from widgets.toolbar import ToolbarButton
 
@@ -680,7 +682,17 @@ class AIPanel(QWidget):
             elif api_key.startswith("AIzaSy") and provider.lower() != "gemini":
                 self.add_bubble(f"⚠️ API Key Mismatch!\nYour API key starts with 'AIzaSy', which is a Gemini key, but the selected provider is '{provider}'. Please change the AI Provider to 'Gemini' in Settings -> AI Chat.", is_user=False)
                 return
-            
+            elif api_key.lower().startswith("nvapi-") and provider.lower() not in ("nvidia nim", "nvidia", "nim"):
+                self.add_bubble(f"⚠️ API Key Mismatch!\nYour API key starts with 'nvapi-', which is an NVIDIA key, but the selected provider is '{provider}'. Please change the AI Provider to 'NVIDIA NIM' in Settings -> AI Chat.", is_user=False)
+                return
+
+        # On-demand screen attachment — only after the request is valid.
+        try:
+            attachment = attachment_for_prompt(prompt)
+        except ScreenCaptureError as e:
+            self.add_bubble(f"📸 {e}", is_user=False)
+            return
+
         # Add thinking indicator
         self.thinking_bubble = ChatBubble("AI is thinking...", is_user=False, parent=self)
         self.chat_layout.addWidget(self.thinking_bubble)
@@ -691,8 +703,12 @@ class AIPanel(QWidget):
         self.btn_send.setEnabled(False)
         self.input_field.setEnabled(False)
         
-        # Spawn thread worker
-        self.active_worker = AIWorker(provider, model, api_key, prompt)
+        # Spawn thread worker (multimodal when the configured model supports it)
+        self.active_worker = ChatWorker(
+            provider, model, api_key, prompt,
+            attachment=attachment,
+            system_prompt=SYSTEM_PROMPT,
+        )
         self.active_worker.finished.connect(self.on_response_received)
         self.active_worker.start()
 

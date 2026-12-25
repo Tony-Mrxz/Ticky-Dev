@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (QWidget, QAbstractButton, QVBoxLayout, QHBoxLayou
                                QLabel, QPushButton, QGraphicsDropShadowEffect,
                                QStackedWidget, QSlider, QLineEdit, QFrame, QScrollArea,
                                QGraphicsOpacityEffect, QComboBox, QListWidget, QListWidgetItem,
-                               QColorDialog)
+                               QCheckBox, QColorDialog)
 from PySide6.QtGui import QPainter, QColor, QPen, QBrush, QFont, QKeySequence, QRegularExpressionValidator, QDesktopServices
 from styles import theme, qss
 from utils import config
@@ -673,6 +673,72 @@ class SettingsWindow(QWidget):
         self.switch_sos = ToggleSwitch(window_section)
         self.switch_sos.setChecked(config.load_start_on_startup())
         _add_gen_row(window_inner, "Start on Startup", "Open Ticky automatically when you sign in", self.switch_sos)
+
+        _add_divider(window_inner)
+
+        self.switch_typing_echo = ToggleSwitch(window_section)
+        self.switch_typing_echo.setChecked(config.load_idle_typing_echo_enabled(True))
+        self.switch_typing_echo.toggled.connect(self.on_idle_typing_echo_toggled)
+        _add_gen_row(window_inner, "Idle Typing Echo", "Display live typed keystrokes inside the idle notch", self.switch_typing_echo)
+
+        _add_divider(window_inner)
+
+        self.switch_startup_hello = ToggleSwitch(window_section)
+        self.switch_startup_hello.setChecked(config.load_startup_hello_enabled(True))
+        _add_gen_row(window_inner, "Startup Hello Greeting", "Show the cursive Freehand 'Hello' animation each time Ticky launches", self.switch_startup_hello)
+
+        _add_divider(window_inner)
+
+        self.switch_device_alerts = ToggleSwitch(window_section)
+        self.switch_device_alerts.setChecked(config.load_device_notifications_enabled(True))
+        _add_gen_row(window_inner, "Bluetooth & Charger Alerts", "Show dynamic notch toasts when Bluetooth devices connect or charger plugs in", self.switch_device_alerts)
+
+        # Gaming Mode Card
+        gaming_section = QFrame(gen_content)
+        gaming_section.setObjectName("SettingSection")
+        gaming_inner = QVBoxLayout(gaming_section)
+        gaming_inner.setContentsMargins(12, 10, 12, 10)
+        gaming_inner.setSpacing(0)
+
+        self.switch_gaming_mode = ToggleSwitch(gaming_section)
+        self.switch_gaming_mode.setChecked(config.load_gaming_mode_enabled(False))
+        self.switch_gaming_mode.toggled.connect(self.on_gaming_mode_toggled)
+        _add_gen_row(gaming_inner, "Gaming Mode (Manual)", "Pause notch peeks, wake listening, and typing capture immediately", self.switch_gaming_mode)
+
+        _add_divider(gaming_inner)
+
+        self.switch_gaming_auto = ToggleSwitch(gaming_section)
+        self.switch_gaming_auto.setChecked(config.load_gaming_mode_auto(True))
+        self.switch_gaming_auto.toggled.connect(self.on_gaming_auto_toggled)
+        _add_gen_row(gaming_inner, "Auto-Detect Fullscreen Games", "Automatically enter Gaming Mode when a fullscreen game or app is active", self.switch_gaming_auto)
+
+        _add_divider(gaming_inner)
+
+        self.combo_gaming_style = QComboBox(gaming_section)
+        self.combo_gaming_style.addItems(["Silent (Hide & 0% CPU)", "Mini HUD Pill (Click-Through)"])
+        self.combo_gaming_style.setStyleSheet(f"""
+            QComboBox {{
+                background: {theme.MAIN_CARD_COLOR};
+                color: {theme.TEXT_PRIMARY};
+                border: 1px solid {theme.BORDER_COLOR};
+                border-radius: 6px;
+                font-size: 11px;
+                padding: 4px 8px;
+                min-width: 170px;
+            }}
+            QComboBox::drop-down {{
+                border: none;
+            }}
+        """)
+        self.combo_gaming_style.setCurrentIndex(1 if config.load_gaming_mode_style("silent") == "mini_hud" else 0)
+        self.combo_gaming_style.currentIndexChanged.connect(self.on_gaming_style_changed)
+        _add_gen_row(gaming_inner, "Gaming Overlay Style", "Hide completely or float a non-clickable Clock, CPU, GPU & RAM bar", self.combo_gaming_style)
+
+        _add_divider(gaming_inner)
+
+        self.switch_gaming_pre_boost = ToggleSwitch(gaming_section)
+        self.switch_gaming_pre_boost.setChecked(config.load_gaming_mode_pre_boost(False))
+        _add_gen_row(gaming_inner, "Pre-Game Memory Boost", "Run Mem Reduct standby RAM cleanup automatically when Gaming Mode starts", self.switch_gaming_pre_boost)
         
         # Display Card
         display_section = QFrame(gen_content)
@@ -757,6 +823,11 @@ class SettingsWindow(QWidget):
         lbl_sys_title.setObjectName("SettingSectionTitle")
         gen_content_layout.addWidget(lbl_sys_title)
         gen_content_layout.addWidget(window_section)
+
+        lbl_gaming_title = QLabel("Gaming Mode", gen_content)
+        lbl_gaming_title.setObjectName("SettingSectionTitle")
+        gen_content_layout.addWidget(lbl_gaming_title)
+        gen_content_layout.addWidget(gaming_section)
 
         lbl_streaming_title = QLabel("Privacy & Streaming", gen_content)
         lbl_streaming_title.setObjectName("SettingSectionTitle")
@@ -1374,7 +1445,7 @@ class SettingsWindow(QWidget):
         lbl_provider.setStyleSheet("font-weight: bold; font-size: 11px;")
         
         self.combo_provider = QComboBox(ai_creds_section)
-        self.combo_provider.addItems(["Gemini", "OpenAI", "Claude", "Groq", "OpenRouter", "Ollama", "LM Studio", "Custom (OpenAI-compatible)"])
+        self.combo_provider.addItems(["Gemini", "OpenAI", "Claude", "Groq", "OpenRouter", "NVIDIA NIM", "Ollama", "LM Studio", "Custom (OpenAI-compatible)"])
         self.combo_provider.setStyleSheet(f"""
             QComboBox {{
                 background-color: rgba(0, 0, 0, 60);
@@ -1448,6 +1519,50 @@ class SettingsWindow(QWidget):
         self.btn_fetch_models.clicked.connect(self.fetch_local_models_clicked)
         local_server_row.addWidget(self.btn_fetch_models, 0)
         ai_creds_inner.addLayout(local_server_row)
+
+        # On-demand screen awareness (off = never capture, even for "what's this?")
+        self.chk_screen_awareness = QCheckBox(
+            "Allow on-demand screen context in AI chat (only when I ask about this screen)",
+            ai_creds_section,
+        )
+        self.chk_screen_awareness.setChecked(config.load_screen_awareness_enabled())
+        self.chk_screen_awareness.stateChanged.connect(
+            lambda state: config.save_screen_awareness_enabled(bool(state))
+        )
+        ai_creds_inner.addWidget(self.chk_screen_awareness)
+
+        screen_width_row = QHBoxLayout()
+        screen_width_row.setSpacing(6)
+        lbl_screen_width = QLabel("Max screenshot width:", ai_creds_section)
+        lbl_screen_width.setObjectName("SettingLabel")
+        lbl_screen_width.setStyleSheet("font-weight: bold; font-size: 11px;")
+        self.combo_screen_width = QComboBox(ai_creds_section)
+        self.combo_screen_width.addItems(["640", "960", "1280", "1920"])
+        self.combo_screen_width.setCurrentText(str(config.load_screen_max_width()))
+        self.combo_screen_width.setToolTip(
+            "Lower values are faster on low-end PCs. Ticky never captures continuously."
+        )
+        self.combo_screen_width.currentTextChanged.connect(
+            lambda value: config.save_screen_max_width(value)
+        )
+        screen_width_row.addWidget(lbl_screen_width)
+        screen_width_row.addWidget(self.combo_screen_width, 0, Qt.AlignmentFlag.AlignRight)
+        ai_creds_inner.addLayout(screen_width_row)
+
+        lbl_screen_blocklist = QLabel("Never capture windows containing:", ai_creds_section)
+        lbl_screen_blocklist.setObjectName("SettingLabel")
+        lbl_screen_blocklist.setStyleSheet("font-weight: bold; font-size: 11px;")
+        ai_creds_inner.addWidget(lbl_screen_blocklist)
+        self.input_screen_blocklist = QLineEdit(ai_creds_section)
+        self.input_screen_blocklist.setObjectName("SpotifyInput")
+        self.input_screen_blocklist.setPlaceholderText("password, keepass, bank, ...")
+        self.input_screen_blocklist.setText(", ".join(config.load_screen_blocklist()))
+        self.input_screen_blocklist.editingFinished.connect(
+            lambda: config.save_screen_blocklist(
+                [item.strip() for item in self.input_screen_blocklist.text().split(",") if item.strip()]
+            )
+        )
+        ai_creds_inner.addWidget(self.input_screen_blocklist)
 
         # Voice Dictation section (microphone selection)
         dictation_section = QFrame(ai_content)
@@ -2248,6 +2363,23 @@ class SettingsWindow(QWidget):
         row5.addWidget(lbl_voice_cmd)
         row5.addWidget(self.input_voice_command_shortcut, 0, Qt.AlignmentFlag.AlignRight)
         inputs_inner.addLayout(row5)
+
+        sep_sc5 = QFrame(inputs_section)
+        sep_sc5.setObjectName("SettingRowDivider")
+        sep_sc5.setFixedHeight(1)
+        inputs_inner.addWidget(sep_sc5)
+
+        # 6. Gaming Mode Shortcut Row
+        row6 = QHBoxLayout()
+        lbl_gaming_sc = QLabel("Gaming Mode:", inputs_section)
+        lbl_gaming_sc.setObjectName("SettingLabel")
+        lbl_gaming_sc.setStyleSheet("font-weight: bold; font-size: 11px;")
+
+        self.input_gaming_mode_shortcut = ShortcutLineEdit(inputs_section)
+        self.input_gaming_mode_shortcut.setFixedWidth(180)
+        row6.addWidget(lbl_gaming_sc)
+        row6.addWidget(self.input_gaming_mode_shortcut, 0, Qt.AlignmentFlag.AlignRight)
+        inputs_inner.addLayout(row6)
         
         # Load values
         saved_shortcuts = config.load_shortcuts()
@@ -2256,6 +2388,7 @@ class SettingsWindow(QWidget):
         self.input_voice_dictation_shortcut.setText(saved_shortcuts.get("voice_dictation", "Alt+D"))
         self.input_app_search_shortcut.setText(saved_shortcuts.get("app_search", "Alt+W"))
         self.input_voice_command_shortcut.setText(saved_shortcuts.get("voice_command", "Alt+V"))
+        self.input_gaming_mode_shortcut.setText(saved_shortcuts.get("gaming_mode", "Alt+G"))
         
         shortcut_content_layout.addWidget(shortcuts_guide_section)
         shortcut_content_layout.addWidget(inputs_section)
@@ -2530,6 +2663,31 @@ class SettingsWindow(QWidget):
         if notch and hasattr(notch, "set_idle_translucent_timeout"):
             notch.set_idle_translucent_timeout(timeout_val)
 
+    def on_idle_typing_echo_toggled(self, checked):
+        config.save_idle_typing_echo_enabled(bool(checked))
+        notch = self._get_notch()
+        if notch and hasattr(notch, "set_idle_typing_echo_enabled"):
+            notch.set_idle_typing_echo_enabled(bool(checked))
+
+    def on_gaming_mode_toggled(self, checked):
+        config.save_gaming_mode_enabled(bool(checked))
+        notch = self._get_notch()
+        if notch and hasattr(notch, "set_gaming_mode"):
+            notch.set_gaming_mode(bool(checked), source="manual")
+
+    def on_gaming_auto_toggled(self, checked):
+        config.save_gaming_mode_auto(bool(checked))
+        notch = self._get_notch()
+        if notch and hasattr(notch, "refresh_gaming_mode_state"):
+            notch.refresh_gaming_mode_state()
+
+    def on_gaming_style_changed(self, index):
+        style_val = "mini_hud" if index == 1 else "silent"
+        config.save_gaming_mode_style(style_val)
+        notch = self._get_notch()
+        if notch and hasattr(notch, "refresh_gaming_mode_state"):
+            notch.refresh_gaming_mode_state()
+
     def on_hide_streaming_toggled(self, checked):
         config.save_hide_while_streaming(checked)
         from utils.window_capture import set_window_capture_exclusion
@@ -2608,6 +2766,21 @@ class SettingsWindow(QWidget):
         config.save_start_on_startup(sos)
         config.save_hide_while_streaming(hws)
         config.save_check_for_updates(cfu)
+
+        if hasattr(self, "switch_typing_echo"):
+            config.save_idle_typing_echo_enabled(self.switch_typing_echo.isChecked())
+        if hasattr(self, "switch_startup_hello"):
+            config.save_startup_hello_enabled(self.switch_startup_hello.isChecked())
+        if hasattr(self, "switch_device_alerts"):
+            config.save_device_notifications_enabled(self.switch_device_alerts.isChecked())
+        if hasattr(self, "switch_gaming_mode"):
+            config.save_gaming_mode_enabled(self.switch_gaming_mode.isChecked())
+        if hasattr(self, "switch_gaming_auto"):
+            config.save_gaming_mode_auto(self.switch_gaming_auto.isChecked())
+        if hasattr(self, "combo_gaming_style"):
+            config.save_gaming_mode_style("mini_hud" if self.combo_gaming_style.currentIndex() == 1 else "silent")
+        if hasattr(self, "switch_gaming_pre_boost"):
+            config.save_gaming_mode_pre_boost(self.switch_gaming_pre_boost.isChecked())
 
         if hasattr(self, "combo_notch_pos"):
             pos_val = "dynamic_island" if self.combo_notch_pos.currentIndex() == 0 else "top_notch"
@@ -2918,6 +3091,8 @@ class SettingsWindow(QWidget):
                 warning_msg = f"API key starts with 'sk-' (OpenAI), but provider is '{provider}'."
             elif key.startswith("AIzaSy") and provider != "Gemini":
                 warning_msg = f"API key starts with 'AIzaSy' (Gemini), but provider is '{provider}'."
+            elif key.lower().startswith("nvapi-") and provider != "NVIDIA NIM":
+                warning_msg = f"API key starts with 'nvapi-' (NVIDIA), but provider is '{provider}'."
 
         if warning_msg:
             from PySide6.QtWidgets import QMessageBox
@@ -2959,6 +3134,7 @@ class SettingsWindow(QWidget):
         d_sc = self.input_voice_dictation_shortcut.text().strip()
         s_sc = self.input_app_search_shortcut.text().strip()
         v_sc = self.input_voice_command_shortcut.text().strip()
+        g_sc = self.input_gaming_mode_shortcut.text().strip()
         
         config.save_shortcuts({
             "toggle_window": t_sc if t_sc and t_sc != "None" else "",
@@ -2966,6 +3142,7 @@ class SettingsWindow(QWidget):
             "voice_dictation": d_sc if d_sc and d_sc != "None" else "",
             "app_search": s_sc if s_sc and s_sc != "None" else "",
             "voice_command": v_sc if v_sc and v_sc != "None" else "",
+            "gaming_mode": g_sc if g_sc and g_sc != "None" else "",
         })
         
         if self.parent_window and hasattr(self.parent_window, 'register_global_hotkeys'):
@@ -3054,6 +3231,14 @@ class SettingsWindow(QWidget):
                     "OpenRouter Keys",
                     "Create Key",
                     "Uses open-source models through OpenRouter's unified endpoint."
+                ),
+                "NVIDIA NIM": (
+                    "https://build.nvidia.com/",
+                    "NVIDIA build",
+                    "Get API Key",
+                    "Uses the OpenAI-compatible NVIDIA endpoint. "
+                    "Screen-aware Nemotron Nano Omni supports images; "
+                    "free-tier prompts may be recorded — avoid sensitive windows."
                 )
             }
 
@@ -3080,6 +3265,7 @@ class SettingsWindow(QWidget):
                 "Claude": "claude-3-5-sonnet-20241022",
                 "Groq": "openai/gpt-oss-120b",
                 "OpenRouter": "meta-llama/llama-3-8b-instruct:free",
+                "NVIDIA NIM": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
                 "Ollama": "llama3.2",
                 "LM Studio": "",
                 "Custom (OpenAI-compatible)": ""

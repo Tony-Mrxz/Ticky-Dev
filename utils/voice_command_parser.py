@@ -13,6 +13,7 @@ Handles:
 
 from __future__ import annotations
 
+import collections
 import datetime
 import difflib
 import re
@@ -20,12 +21,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
 
-COMMAND_INITIAL_PROMPT = (
-    "Ticky. Hey Ticky. Ticky time. Ticky tasks. Ticky show tasks. "
-    "Ticky add task. Ticky set alarm at 7:30 AM. Ticky remind me in 10 minutes. "
-    "Ticky weather. Ticky hardware. Ticky music. Ticky notes. Ticky calendar. "
-    "Ticky bucket. Ticky timer."
-)
+# Deliberately empty: a prompt made of repeated "Ticky ..." imperatives makes Whisper
+# hallucinate that exact list during silence/room noise (e.g. "Ticky notes." dozens of
+# times), which then passed the parser as real commands. Intent is handled here instead.
+COMMAND_INITIAL_PROMPT = ""
 
 # Common Whisper silence/noise hallucinations to reject immediately.
 HALLUCINATION_PHRASES = {
@@ -55,6 +54,13 @@ HALLUCINATION_PHRASES = {
     "laughter",
     "subtitles by the amara org community",
     "amara org",
+    # Noise-only transcriptions observed in the wild (Whisper filling silence).
+    "black button on the",
+    "apple pen pencil",
+    "in day",
+    "yes and",
+    "insert",
+    "sunday as a",
 }
 
 FILLER_PREFIXES = {"hey", "ok", "okay", "hi", "hello", "yo", "please", "um", "uh"}
@@ -86,29 +92,52 @@ STRICT_WAKE_VARIANTS = {
     "tikiy",
 }
 
-# Words Whisper occasionally substitutes for "Ticky" that are also real English words.
-# These only count as a wake word when greeted ("hey sticky ...") OR when the rest of the
-# phrase matches a known Ticky command!
+# Words Whisper actually substitutes for "Ticky". These only count as a wake word
+# when greeted ("hey sticky ...") or followed by a specific command body.
+# Generic English words ("tick", "kitty", "techy", "nicky", ...) were removed:
+# they let casual speech such as "kitty notes" or "tacky timer" fire real commands.
 SOFT_WAKE_VARIANTS = {
     "sticky",
     "tricky",
-    "tick",
-    "ticks",
-    "dicky",
-    "diky",
-    "picky",
-    "nicky",
-    "nikki",
-    "vicky",
-    "ricky",
-    "mickey",
     "tacky",
-    "techy",
-    "techie",
-    "kitty",
     "dickey",
-    "tigi",
-    "tika",
+}
+
+# Bare nouns that match several intents. When the wake word was only a *soft*
+# phonetic guess (e.g. "sticky", "kitty") and the entire body is one of these,
+# the phrase is far more likely casual speech than a real command.
+AMBIGUOUS_BARE_INTENTS = {
+    "time",
+    "clock",
+    "tasks",
+    "task",
+    "todo",
+    "notes",
+    "note",
+    "reminders",
+    "reminder",
+    "alarms",
+    "alarm",
+    "timer",
+    "stopwatch",
+    "music",
+    "media",
+    "spotify",
+    "player",
+    "song",
+    "weather",
+    "forecast",
+    "hardware",
+    "stats",
+    "telemetry",
+    "calendar",
+    "schedule",
+    "date",
+    "bucket",
+    "chat",
+    "assistant",
+    "dashboard",
+    "home",
 }
 
 WORD_NUMBERS = {
@@ -133,7 +162,38 @@ def _normalize_text(text: str) -> str:
     # Replace Whisper non-alphanumeric punctuation (keep ':' and '/' and apostrophes/hyphens briefly)
     s = re.sub(r"[\[\]\(\)\{\}<>\"`~*!?,.;]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
+    # Whisper often emits "8 p.m." -> after punctuation stripping becomes "8 p m".
+    s = re.sub(r"\b([ap])\s*m\b", r"\1m", s)
     return s
+
+
+def _is_repetition_loop(words: list[str]) -> bool:
+    """
+    Detect Whisper's silence-hallucination loops such as
+    "Ticky notes. Ticky notes. ..." or "Ticky. Ticky. Ticky.".
+
+    A real spoken command never repeats the same short phrase over and over, so
+    this is a safe and very effective rejection signal.
+    """
+    n = len(words)
+    if n < 4:
+        return False
+
+    counts = collections.Counter(words)
+    top_count = counts.most_common(1)[0][1]
+    if top_count >= 3 and len(counts) <= 2:
+        return True
+
+    for period in range(1, min(5, n)):
+        unit = words[:period]
+        repeats = n // period
+        if repeats < 2:
+            continue
+        if repeats * period < max(4, n * 0.7):
+            continue
+        if all(words[k * period : (k + 1) * period] == unit for k in range(repeats)):
+            return True
+    return False
 
 
 def _is_hallucination(norm: str) -> bool:
@@ -144,6 +204,35 @@ def _is_hallucination(norm: str) -> bool:
         return True
     # Single filler words shouldn't pass
     if len(cleaned) <= 2:
+        return True
+    if _is_repetition_loop(cleaned.split()):
+        return True
+    return False
+
+
+# Noise-only transcripts that are never useful as typed dictation text. Kept narrow
+# so ordinary short dictation ("yes", "okay", "stop") is still injected normally.
+DICTATION_NOISE_PHRASES = {
+    "thank you for watching",
+    "thanks for watching",
+    "subtitles by the amara org community",
+    "amara org",
+    "applause",
+    "laughter",
+    "black button on the",
+    "apple pen pencil",
+    "aron no risk guard coach",
+}
+
+
+def is_dictation_hallucination(text: str) -> bool:
+    """Reject Whisper silence/noise artifacts before they get typed into an app."""
+    norm = _normalize_text(text)
+    if not norm:
+        return True
+    if norm in DICTATION_NOISE_PHRASES:
+        return True
+    if _is_repetition_loop(norm.split()):
         return True
     return False
 
@@ -175,7 +264,7 @@ def _is_phonetic_ticky(word: str) -> Tuple[bool, bool]:
         return True, True
     if w in SOFT_WAKE_VARIANTS:
         return True, False
-    if len(w) >= 4 and difflib.SequenceMatcher(None, w, "ticky").ratio() >= 0.74:
+    if len(w) >= 4 and difflib.SequenceMatcher(None, w, "ticky").ratio() >= 0.84:
         return True, False
     return False, False
 
@@ -260,8 +349,8 @@ def parse_reminder_details(phrase: str, now: Optional[datetime.datetime] = None)
 
     # Strip command preamble
     cleaned = re.sub(
-        r"^(?:set\s+(?:an?\s+)?(?:alarm|reminder)|add\s+(?:an?\s+)?(?:alarm|reminder)|"
-        r"create\s+(?:an?\s+)?(?:alarm|reminder)|remind\s+me|wake\s+me\s+up|alarm|reminder)\b",
+        r"^(?:set\s+(?:an?\s+)?(?:alarm|reminder|remainder)|add\s+(?:an?\s+)?(?:alarm|reminder|remainder)|"
+        r"create\s+(?:an?\s+)?(?:alarm|reminder|remainder)|remind\s+me|remaind\s+me|wake\s+me\s+up|alarm|reminder|remainder)\b",
         "",
         text,
     ).strip()
@@ -321,14 +410,14 @@ def parse_reminder_details(phrase: str, now: Optional[datetime.datetime] = None)
     # 3. Absolute times: "at 7:30 pm", "for 6 15 am", "at 19:45", "at 8 o'clock pm", "at 7"
     if target_dt is None:
         m_abs = re.search(
-            r"\b(?:(?:at|for|by|around)\s+)?(\d{1,2})(?:[:\s](\d{2}))?\s*(?:o'?clock)?\s*(a\.?m\.?|p\.?m\.?|am|pm)?\b",
+            r"\b(?:(?:at|for|by|around|to)\s+)?(\d{1,2})(?:[:\s](\d{2}))?\s*(?:o'?clock)?\s*(a\.?m\.?|p\.?m\.?|am|pm)?\b",
             cleaned_no_day,
         )
         if m_abs:
             raw_hr = int(m_abs.group(1))
             raw_mi = int(m_abs.group(2)) if m_abs.group(2) else 0
             ampm_raw = (m_abs.group(3) or "").replace(".", "").lower()
-            has_prefix_kw = bool(re.search(r"^(?:at|for|by|around)\b", m_abs.group(0)))
+            has_prefix_kw = bool(re.search(r"^(?:at|for|by|around|to)\b", m_abs.group(0)))
 
             # Guard against standalone numbers with no time cues like "remind me 2 buy milk"
             if (m_abs.group(2) or ampm_raw or has_prefix_kw or "oclock" in m_abs.group(0) or "o'clock" in m_abs.group(0)):
@@ -417,7 +506,7 @@ def _parse_intent_body(body: str, raw_text: str, now: Optional[datetime.datetime
     cmd = re.sub(r"^(?:show\s+me\s+(?:the\s+)?|tell\s+me\s+(?:the\s+)?|give\s+me\s+(?:the\s+)?)", "", cmd).strip()
 
     # 1. Alarm / Reminder Creation (must run BEFORE "time"/"tasks" since phrasing can say "at 7")
-    if re.search(r"\b(?:set\s+(?:an?\s+)?(?:alarm|reminder)|add\s+(?:an?\s+)?(?:alarm|reminder)|create\s+(?:an?\s+)?(?:alarm|reminder)|remind\s+me|wake\s+me\s+up)\b", cmd):
+    if re.search(r"\b(?:set\s+(?:an?\s+)?(?:alarm|reminder|remainder)|add\s+(?:an?\s+)?(?:alarm|reminder|remainder)|create\s+(?:an?\s+)?(?:alarm|reminder|remainder)|remind\s+me|remaind\s+me|wake\s+me\s+up)\b", cmd):
         details = parse_reminder_details(cmd, now=now)
         if details:
             return VoiceCommand("set_reminder", details, raw_text=raw_text, cleaned_text=cmd)
@@ -432,7 +521,7 @@ def _parse_intent_body(body: str, raw_text: str, now: Optional[datetime.datetime
             return VoiceCommand("set_reminder", details, raw_text=raw_text, cleaned_text=cmd)
 
     # Bare "alarm at 7 am" / "reminder in 5 minutes"
-    if re.match(r"^(?:alarm|reminder)\s+(?:at|for|in|after)\b", cmd):
+    if re.match(r"^(?:alarm|reminder|remainder)\s+(?:at|for|in|after)\b", cmd):
         details = parse_reminder_details(cmd, now=now)
         if details:
             return VoiceCommand("set_reminder", details, raw_text=raw_text, cleaned_text=cmd)
@@ -474,6 +563,14 @@ def _parse_intent_body(body: str, raw_text: str, now: Optional[datetime.datetime
     if re.search(r"\b(?:weather|forecast|temperature|rain)\b", cmd):
         return VoiceCommand("show_weather", {}, raw_text=raw_text, cleaned_text=cmd)
 
+    # 6.5 Gaming Mode ("Ticky gaming mode", "Ticky enable gaming mode", "Ticky turn off gaming mode")
+    if re.search(r"\b(?:gaming|game)\s+mode\b", cmd):
+        if re.search(r"\b(?:off|disable|exit|stop|quit)\b", cmd):
+            return VoiceCommand("toggle_gaming_mode", {"enabled": False}, raw_text=raw_text, cleaned_text=cmd)
+        if re.search(r"\b(?:on|enable|start|enter)\b", cmd):
+            return VoiceCommand("toggle_gaming_mode", {"enabled": True}, raw_text=raw_text, cleaned_text=cmd)
+        return VoiceCommand("toggle_gaming_mode", {"enabled": None}, raw_text=raw_text, cleaned_text=cmd)
+
     # 7. Hardware / System Telemetry
     if re.search(r"\b(?:hardware|system\s*stats|stats|telemetry|cpu|gpu|ram|memory|battery|performance)\b", cmd):
         return VoiceCommand("show_hardware", {}, raw_text=raw_text, cleaned_text=cmd)
@@ -500,7 +597,11 @@ def _parse_intent_body(body: str, raw_text: str, now: Optional[datetime.datetime
     if re.search(r"\b(?:calendar|schedule|events?|date)\b", cmd):
         return VoiceCommand("show_calendar", {}, raw_text=raw_text, cleaned_text=cmd)
 
-    # 11. Bucket
+    # 11. Ticky Drop ("Ticky drop", "Ticky share", "Ticky send file") & Bucket
+    if re.search(r"\b(?:ticky\s*drop|drop\s*share|send\s*files?|share\s*files?|transfer)\b", cmd) or cmd == "drop" or cmd == "share":
+        return VoiceCommand("show_ticky_drop", {}, raw_text=raw_text, cleaned_text=cmd)
+
+    # 11b. Bucket
     if re.search(r"\b(?:bucket|drop\s*box|dropped\s*files?|shelf)\b", cmd):
         return VoiceCommand("show_bucket", {}, raw_text=raw_text, cleaned_text=cmd)
 
@@ -521,6 +622,17 @@ def _parse_intent_body(body: str, raw_text: str, now: Optional[datetime.datetime
         return VoiceCommand("show_dashboard", {}, raw_text=raw_text, cleaned_text=cmd)
     if cmd in ("close", "hide", "collapse", "exit", "cancel", "never mind", "nevermind", "go away", "dismiss"):
         return VoiceCommand("collapse", {}, raw_text=raw_text, cleaned_text=cmd)
+
+    # 15. Open-ended questions -> hand to Ticky AI instead of doing nothing.
+    # This is what makes "what's this about?", "how do I set this up?" and
+    # "read this" work as voice queries. Deterministic commands above always win.
+    if len(cmd.split()) >= 2 and re.search(
+        r"\b(?:what|why|how|when|where|who|explain|describe|read|tell|summari[sz]e|translate|setup|set up|about)\b",
+        cmd,
+    ):
+        query = re.sub(r"^(?:ticky|sticky|kitty|tiky|tacky)\s+", "", (raw_text or "").strip(), flags=re.I)
+        query = query.strip() or raw_text.strip()
+        return VoiceCommand("ask_ai", {"query": query}, raw_text=raw_text, cleaned_text=cmd)
 
     return None
 
@@ -548,6 +660,12 @@ def parse_voice_command(
     remainder, is_strict = strip_wake_word(norm)
     if require_wake_word:
         if remainder is None:
+            return None
+        # A soft wake-word substitution ("sticky", "kitty", ...) is only trusted when
+        # it was greeted ("hey sticky ...") or the body is more specific than a single
+        # generic noun. Otherwise ordinary conversation can fire commands.
+        body_words = remainder.split()
+        if not is_strict and len(body_words) == 1 and body_words[0] in AMBIGUOUS_BARE_INTENTS:
             return None
         parsed = _parse_intent_body(remainder, raw_text=raw_text, now=now)
         if parsed is not None:

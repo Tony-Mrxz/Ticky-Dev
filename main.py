@@ -187,17 +187,69 @@ def main():
     tray_icon = QSystemTrayIcon(ticky_icon, app)
     tray_icon.setToolTip("Ticky")
     
-    # Create tray menu
+    # Create tray menu with live quick toggles
     tray_menu = QMenu()
-    
+
     show_hide_action = tray_menu.addAction("Show/Hide")
     show_hide_action.triggered.connect(window.toggle_notch_visibility)
-    
+
+    tray_menu.addSeparator()
+
+    gaming_action = tray_menu.addAction("Gaming Mode")
+    gaming_action.setCheckable(True)
+
+    wake_action = tray_menu.addAction('Voice Wake Word ("Ticky")')
+    wake_action.setCheckable(True)
+
+    ghost_action = tray_menu.addAction("Ghost Island (Idle Fade)")
+    ghost_action.setCheckable(True)
+
+    def _sync_tray_toggles():
+        notch = getattr(window, "notch_widget", None)
+        gaming_on = bool(getattr(notch, "gaming_mode_active", False) or config.load_gaming_mode_enabled(False))
+        gaming_action.setChecked(gaming_on)
+        wake_action.setChecked(config.load_voice_wake_word_enabled(True))
+        ghost_action.setChecked(config.load_idle_translucent_timeout(60) > 0)
+
+    def _on_tray_gaming_toggled(checked):
+        notch = getattr(window, "notch_widget", None)
+        if notch and hasattr(notch, "set_gaming_mode"):
+            notch.set_gaming_mode(bool(checked), source="manual")
+
+    def _on_tray_wake_toggled(checked):
+        config.save_voice_wake_word_enabled(bool(checked))
+        notch = getattr(window, "notch_widget", None)
+        if notch and hasattr(notch, "voice_command_service") and notch.voice_command_service:
+            notch.voice_command_service.refresh_settings()
+
+    def _on_tray_ghost_toggled(checked):
+        timeout_val = 60 if checked else 0
+        config.save_idle_translucent_timeout(timeout_val)
+        notch = getattr(window, "notch_widget", None)
+        if notch and hasattr(notch, "set_idle_translucent_timeout"):
+            notch.set_idle_translucent_timeout(timeout_val)
+
+    def _on_tray_check_updates():
+        window.show_settings_menu()
+        if getattr(window, "settings_window", None) and hasattr(window.settings_window, "check_for_updates_now"):
+            window.settings_window.check_for_updates_now()
+
+    gaming_action.triggered.connect(_on_tray_gaming_toggled)
+    wake_action.triggered.connect(_on_tray_wake_toggled)
+    ghost_action.triggered.connect(_on_tray_ghost_toggled)
+    tray_menu.aboutToShow.connect(_sync_tray_toggles)
+    _sync_tray_toggles()
+
+    tray_menu.addSeparator()
+
     settings_action = tray_menu.addAction("Settings")
     settings_action.triggered.connect(window.show_settings_menu)
-    
+
+    check_updates_action = tray_menu.addAction("Check for Updates")
+    check_updates_action.triggered.connect(_on_tray_check_updates)
+
     tray_menu.addSeparator()
-    
+
     quit_action = tray_menu.addAction("Quit")
     quit_action.triggered.connect(app.quit)
     

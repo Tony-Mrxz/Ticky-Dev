@@ -88,7 +88,7 @@ class HardwareWorker(QThread):
             import win32pdh
             self._gpu_query = win32pdh.OpenQuery()
             self._gpu_counter = win32pdh.AddCounter(
-                self._gpu_query, r'\GPU Engine(*engtype_3D)\Utilization Percentage'
+                self._gpu_query, r'\GPU Engine(*)\Utilization Percentage'
             )
             win32pdh.CollectQueryData(self._gpu_query)
         except Exception:
@@ -117,8 +117,16 @@ class HardwareWorker(QThread):
             import win32pdh
             win32pdh.CollectQueryData(self._gpu_query)
             res = win32pdh.GetFormattedCounterArray(self._gpu_counter, win32pdh.PDH_FMT_DOUBLE)
-            if isinstance(res, dict):
-                return min(100.0, max(0.0, sum(v for v in res.values() if v > 0)))
+            if isinstance(res, dict) and res:
+                engine_totals = {}
+                for inst, val in res.items():
+                    if val <= 0:
+                        continue
+                    eng_key = inst.split("engtype_")[-1] if "engtype_" in inst else "3D"
+                    engine_totals[eng_key] = engine_totals.get(eng_key, 0.0) + float(val)
+                if engine_totals:
+                    return min(100.0, max(0.0, max(engine_totals.values())))
+                return 0.0
         except Exception:
             self._gpu_error_count += 1
             if self._gpu_error_count >= 3:

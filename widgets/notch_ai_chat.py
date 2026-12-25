@@ -29,8 +29,12 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtMultimedia import QMediaCaptureSession, QAudioInput, QMediaRecorder
 
 from utils import config
+from utils.ai_vision import ChatWorker
+from utils.screen_context import (
+    ScreenCaptureError, capture_screen, should_attach_screen,
+)
 from styles import theme
-from widgets.ai_panel import AIWorker, SYSTEM_PROMPT
+from widgets.ai_panel import SYSTEM_PROMPT
 
 # SVG Icons
 SEND_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24">
@@ -40,6 +44,10 @@ SEND_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fil
 MIC_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24"><path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm-1-9c0-.55.45-1 1-1s1 .45 1 1v6c0 .55-.45 1-1 1s-1-.45-1-1V5zm6 6c0 2.76-2.24 5-5 5s-5-2.24-5-5H5c0 3.53 2.61 6.43 6 6.92V21h2v-2.08c3.39-.49 6-3.39 6-6.92h-2z"/></svg>"""
 
 MIC_RECORDING_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24"><path d="M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/><circle cx="12" cy="7.5" r="2.5"/></svg>"""
+
+SCREEN_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24"><path d="M21 3H3c-1.1 0-2 .9-2 2v11c0 1.1.9 2 2 2h7l-1 2H7v2h10v-2h-2l-1-2h7c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2m0 13H3V5h18z"/></svg>"""
+
+_SCREEN_CAPTURE_FAILED = object()
 
 COPY_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="COLOR_PLACEHOLDER" viewBox="0 0 24 24"><path d="M20 2H10c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2m0 12H10V4h10z"></path><path d="M14 20H4V10h2V8H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h10c1.1 0 2-.9 2-2v-2h-2z"></path></svg>"""
 
@@ -768,10 +776,11 @@ class NotchMiniAIChat(QWidget):
     Mini AI Chat interface inside the Notch Widget.
     Contains scrollable messages and the bottom input bar with Send and Voice buttons.
     """
-    def __init__(self, notch_widget, parent=None):
+    def __init__(self, notch_widget, parent=None, compact_voice=False):
         super().__init__(parent)
         self.notch = notch_widget
         self.main_window = getattr(notch_widget, "main_window", None)
+        self.compact_voice = bool(compact_voice)
 
         self.active_worker = None
         self.voice_worker = None
@@ -779,8 +788,12 @@ class NotchMiniAIChat(QWidget):
         self.recording_path = None
         self.last_created_task = None
         self.has_messages = False
+        self._screen_attachment = None
 
-        self._init_audio_capture()
+        # The compact voice-answer view is text-only; reuse no second microphone
+        # session. The spoken query is already transcribed before this state opens.
+        if not self.compact_voice:
+            self._init_audio_capture()
         self._init_ui()
 
     def _init_audio_capture(self):
@@ -868,11 +881,20 @@ class NotchMiniAIChat(QWidget):
         # Voice Input Button (New)
         self.btn_voice = NotchIconButton(MIC_SVG, "Voice Input (Click to speak)", self.input_card)
         self.btn_voice.clicked.connect(self.toggle_voice_recording)
+        self.btn_voice.setVisible(not self.compact_voice)
+
+        # On-demand screen attachment button
+        self.btn_screen = NotchIconButton(SCREEN_SVG, "Attach current window (on demand)", self.input_card)
+        self.btn_screen.clicked.connect(self.toggle_screen_attachment)
+        self.btn_screen.setEnabled(config.load_screen_awareness_enabled())
+        self.btn_screen.setVisible(not self.compact_voice)
 
         # Input Text Field
         font_family = config.load_font_family("DM Sans")
         self.input_field = QLineEdit(self.input_card)
-        self.input_field.setPlaceholderText("Ask Ticky AI or say a task/note...")
+        self.input_field.setPlaceholderText(
+            "Ask a follow-up..." if self.compact_voice else "Ask Ticky AI or say a task/note..."
+        )
         self.input_field.setStyleSheet(f"""
             QLineEdit {{
                 background: transparent;
@@ -888,9 +910,11 @@ class NotchMiniAIChat(QWidget):
         orig_key_press = self.input_field.keyPressEvent
         def on_input_key(ev):
             if ev.key() == Qt.Key.Key_Escape:
-                if self.notch and hasattr(self.notch, "collapse_ai_chat"):
+                if self.notch and hasattr(self.notch, "collapse_voice_answer"):
+                    self.notch.collapse_voice_answer()
+                elif self.notch and hasattr(self.notch, "collapse_ai_chat"):
                     self.notch.collapse_ai_chat()
-                    return
+                return
             orig_key_press(ev)
         self.input_field.keyPressEvent = on_input_key
 
@@ -899,18 +923,87 @@ class NotchMiniAIChat(QWidget):
         self.btn_send.clicked.connect(self.send_message)
 
         input_layout.addWidget(self.btn_voice)
+        input_layout.addWidget(self.btn_screen)
         input_layout.addWidget(self.input_field, 1)
         input_layout.addWidget(self.btn_send)
 
+        # Visible chip shown only when a screenshot is attached.
+        self.screen_chip = QPushButton("📎 Screen attached — click to remove", self)
+        self.screen_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.screen_chip.setStyleSheet(f"""
+            QPushButton {{
+                background: rgba(255, 159, 10, 28);
+                color: {theme.ACCENT_COLOR};
+                border: 1px solid {theme.ACCENT_COLOR};
+                border-radius: 8px;
+                font-size: 10px;
+                padding: 2px 8px;
+            }}
+        """)
+        self.screen_chip.clicked.connect(self.clear_screen_attachment)
+        self.screen_chip.setVisible(False)
+        layout.insertWidget(1, self.screen_chip)
+
         layout.addWidget(self.input_card)
 
-        # Initial Welcome Greeting
-        self.add_bubble("👋 Hi! I'm Ticky AI. Ask me anything, or speak a task/note.", is_user=False)
+        # Initial Welcome Greeting (voice-answer state starts with the spoken query instead)
+        if not self.compact_voice:
+            self.add_bubble("👋 Hi! I'm Ticky AI. Ask me anything, or speak a task/note.", is_user=False)
 
     def _on_input_text_changed(self, text):
         """Enable send button only when input contains non-whitespace text."""
         if hasattr(self, "btn_send") and self.btn_send:
             self.btn_send.setEnabled(bool(text.strip()))
+
+    def _set_screen_attachment(self, attachment):
+        self._screen_attachment = attachment
+        if attachment is None:
+            self.screen_chip.setVisible(False)
+            if hasattr(self, "btn_screen"):
+                self.btn_screen.setActive(False)
+                self.btn_screen.setToolTip("Attach current window (on demand)")
+        else:
+            self.screen_chip.setVisible(True)
+            if hasattr(self, "btn_screen"):
+                self.btn_screen.setActive(True)
+                self.btn_screen.setToolTip("Screen attached — click to remove")
+
+    def clear_screen_attachment(self):
+        self._set_screen_attachment(None)
+
+    def toggle_screen_attachment(self):
+        """Attach or remove one screenshot. Never captures automatically."""
+        if self._screen_attachment is not None:
+            self.clear_screen_attachment()
+            return
+        if not config.load_screen_awareness_enabled():
+            self.add_bubble("Screen awareness is disabled in Settings → AI Config.", is_user=False)
+            return
+        try:
+            attachment = capture_screen(reason="manual")
+        except ScreenCaptureError as e:
+            self.add_bubble(f"📸 {e}", is_user=False)
+            return
+        self._set_screen_attachment(attachment)
+        self.add_bubble(
+            f"📎 Attached a screenshot of {attachment.app_name} — {attachment.window_title}. "
+            "Ask me about it, or click the chip to remove it.",
+            is_user=False,
+        )
+
+    def _attachment_for_prompt(self, prompt):
+        """Auto-attach only for explicit/deictic screen questions."""
+        if self._screen_attachment is not None:
+            return self._screen_attachment
+        if not should_attach_screen(prompt):
+            return None
+        try:
+            attachment = capture_screen(reason="prompt")
+        except ScreenCaptureError as e:
+            self.add_bubble(f"📸 {e}", is_user=False)
+            return _SCREEN_CAPTURE_FAILED
+        self._set_screen_attachment(attachment)
+        return attachment
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
@@ -938,6 +1031,27 @@ class NotchMiniAIChat(QWidget):
         QTimer.singleShot(40, lambda: self.scroll.verticalScrollBar().setValue(
             self.scroll.verticalScrollBar().maximum()
         ))
+
+    def reset_conversation(self):
+        """Clear bubbles so a new voice answer shows only its query and reply."""
+        if getattr(self, "active_worker", None) is not None:
+            try:
+                self.active_worker.finished.disconnect(self._on_ai_response)
+            except Exception:
+                pass
+            self.active_worker = None
+        if getattr(self, "thinking_bubble", None) is not None:
+            self.thinking_bubble.deleteLater()
+            self.thinking_bubble = None
+        while self.chat_layout.count() > 1:
+            item = self.chat_layout.takeAt(1)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self.last_created_task = None
+        self.has_messages = False
+        self.clear_screen_attachment()
+        self.input_field.clear()
 
     def toggle_voice_recording(self):
         """Toggle recording microphone audio for voice transcription."""
@@ -1024,8 +1138,8 @@ class NotchMiniAIChat(QWidget):
             else:
                 self.input_field.setPlaceholderText("Could not detect speech. Try again.")
 
-    def send_message(self):
-        prompt = self.input_field.text().strip()
+    def send_message(self, text=None):
+        prompt = (text if text is not None else self.input_field.text()).strip()
         if not prompt:
             return
 
@@ -1066,19 +1180,32 @@ class NotchMiniAIChat(QWidget):
                 self.add_bubble(f"⚠️ **API Key Mismatch!** Your key starts with `AIzaSy` (Gemini), but provider is `{provider}`.",
                                 is_user=False, action_buttons=[{"label": "⚙️ Open Settings", "callback": self.open_settings}])
                 return
+            elif api_key.lower().startswith("nvapi-") and provider.lower() not in ("nvidia nim", "nvidia", "nim"):
+                self.add_bubble(f"⚠️ **API Key Mismatch!** Your key starts with `nvapi-` (NVIDIA), but provider is `{provider}`.",
+                                is_user=False, action_buttons=[{"label": "⚙️ Open Settings", "callback": self.open_settings}])
+                return
+
+        # On-demand screen context — captured only after the request is valid.
+        attachment = self._attachment_for_prompt(prompt)
+        if attachment is _SCREEN_CAPTURE_FAILED:
+            return
 
         # Add thinking bubble and alert notch eyes
         self.thinking_bubble = NotchChatBubble("💭 *Thinking...*", is_user=False, parent=self.chat_content, parent_scroll=self.scroll)
         self.chat_layout.addWidget(self.thinking_bubble)
         self.scroll_to_bottom()
 
-        if hasattr(self.notch, "set_ai_thinking_state"):
+        if not self.compact_voice and hasattr(self.notch, "set_ai_thinking_state"):
             self.notch.set_ai_thinking_state(True)
 
         self.btn_send.setEnabled(False)
         self.input_field.setEnabled(False)
 
-        self.active_worker = AIWorker(provider, model, api_key, prompt)
+        self.active_worker = ChatWorker(
+            provider, model, api_key, prompt,
+            attachment=attachment,
+            system_prompt=SYSTEM_PROMPT,
+        )
         self.active_worker.finished.connect(self._on_ai_response)
         self.active_worker.start()
 
@@ -1088,7 +1215,7 @@ class NotchMiniAIChat(QWidget):
             self.thinking_bubble.deleteLater()
             self.thinking_bubble = None
 
-        if hasattr(self.notch, "set_ai_thinking_state"):
+        if not self.compact_voice and hasattr(self.notch, "set_ai_thinking_state"):
             self.notch.set_ai_thinking_state(False)
 
         self.btn_send.setEnabled(True)
@@ -1096,12 +1223,12 @@ class NotchMiniAIChat(QWidget):
         self.input_field.setFocus()
 
         if not success:
-            if hasattr(self.notch, "trigger_ai_response_expression"):
+            if not self.compact_voice and hasattr(self.notch, "trigger_ai_response_expression"):
                 self.notch.trigger_ai_response_expression(success=False)
             self.add_bubble(f"⚠️ Error: {text}", is_user=False)
             return
 
-        if hasattr(self.notch, "trigger_ai_response_expression"):
+        if not self.compact_voice and hasattr(self.notch, "trigger_ai_response_expression"):
             self.notch.trigger_ai_response_expression(success=True)
 
         actions, chat_response, show_start, created_task_title = self._parse_ai_response(text)

@@ -28,6 +28,7 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtMultimedia import QAudio, QAudioFormat, QAudioSource, QMediaDevices
 
 from utils import config, text_inject
+from utils.voice_command_parser import is_dictation_hallucination
 
 WHISPER_MODEL_NAME = "base.en"
 
@@ -139,7 +140,8 @@ class WhisperWorkerThread(QThread):
             try:
                 # Transcribe with tuned Silero Voice Activity Detection (VAD) filter
                 vad_params = {
-                    "threshold": 0.55 if kind == "dictation" else 0.58,
+                    # Higher threshold = stricter speech detection = fewer noise "speech" frames.
+                    "threshold": 0.55 if kind == "dictation" else 0.68,
                     "min_silence_duration_ms": 350,
                     "speech_pad_ms": 150,
                     "min_speech_duration_ms": 220 if kind == "command" else 250,
@@ -153,8 +155,9 @@ class WhisperWorkerThread(QThread):
                 }
                 if kind == "command":
                     kwargs["condition_on_previous_text"] = False
-                    kwargs["no_speech_threshold"] = 0.55
-                    kwargs["log_prob_threshold"] = -1.0
+                    # Lower no_speech_threshold drops noise-only segments more aggressively.
+                    kwargs["no_speech_threshold"] = 0.45
+                    kwargs["log_prob_threshold"] = -0.8
                     if initial_prompt:
                         kwargs["initial_prompt"] = initial_prompt
 
@@ -163,7 +166,14 @@ class WhisperWorkerThread(QThread):
                     segments = list(segments)
                 except Exception as vad_exc:
                     if kwargs.get("vad_filter") and "silero_vad" in str(vad_exc).lower():
-                        _dbg(f"vad-fallback session={session_id} err={vad_exc!r}")
+                        _dbg(f"vad-unavailable session={session_id} err={vad_exc!r}")
+                        if kind == "command":
+                            # Never transcribe commands with VAD disabled: without it
+                            # Whisper "hears" commands in pure room noise and fires them.
+                            self.command_ready.emit("", session_id)
+                            continue
+                        # Dictation can still be useful without VAD; its text is filtered
+                        # downstream before anything gets typed.
                         kwargs["vad_filter"] = False
                         kwargs.pop("vad_parameters", None)
                         segments, _ = self._model.transcribe(audio_data, **kwargs)
@@ -173,9 +183,13 @@ class WhisperWorkerThread(QThread):
                 kept = []
                 for s in segments:
                     if kind == "command":
-                        if getattr(s, "no_speech_prob", 0.0) > 0.65:
+                        no_speech_prob = getattr(s, "no_speech_prob", 0.0)
+                        avg_logprob = getattr(s, "avg_logprob", 0.0)
+                        if no_speech_prob > 0.5:
+                            _dbg(f"command-drop session={session_id} reason=no-speech p={no_speech_prob:.2f}")
                             continue
-                        if getattr(s, "avg_logprob", 0.0) < -1.25:
+                        if avg_logprob < -0.9:
+                            _dbg(f"command-drop session={session_id} reason=logprob p={avg_logprob:.2f}")
                             continue
                     txt = (s.text or "").strip()
                     if txt:
@@ -225,6 +239,7 @@ class DictationService(QObject):
         self._saw_audio = False
         self._no_signal_warned = False
         self._last_speech_ts = 0.0
+        self._noise_floor = 0.0  # smoothed RMS during silence, for adaptive gating
 
         # Utterance buffering state
         self._pcm_buffer = bytearray()
@@ -309,6 +324,7 @@ class DictationService(QObject):
         self._listening_since = None
         self._saw_audio = False
         self._no_signal_warned = False
+        self._noise_floor = 0.0
 
         # Capture the focused app BEFORE Ticky UI expands.
         self._target_hwnd = text_inject.get_foreground_hwnd()
@@ -494,19 +510,26 @@ class DictationService(QObject):
         level = self._level_from_pcm16(data)
         self._current_level = level
 
-        # Append incoming PCM to audio buffer
-        self._pcm_buffer.extend(data)
+        # Adaptive speech gate: keep the threshold above the observed noise floor so
+        # room hum / fan noise is never treated as speech (and never sent to Whisper).
+        raw_rms = level / LEVEL_RMS_GAIN
+        threshold = max(SILENCE_RMS * 2.0, self._noise_floor * 3.0 + 0.001)
 
         # Voice activity threshold
-        if level > (SILENCE_RMS * 1.5):
+        if raw_rms > threshold:
+            self._pcm_buffer.extend(data)
             self._saw_audio = True
             self._is_speaking = True
             self._last_activity_ts = time.monotonic()
             self._last_speech_ts = time.monotonic()
             self._speech_bytes += len(data)
         else:
+            if not self._is_speaking:
+                # Quiet frame: slowly learn the ambient noise floor.
+                self._noise_floor += (raw_rms - self._noise_floor) * 0.02
             # Check for pause in speech
             if self._is_speaking:
+                self._pcm_buffer.extend(data)
                 silent_gap = time.monotonic() - self._last_speech_ts
                 min_bytes = int(self._sample_rate * 2 * 0.3)  # at least 300ms speech
                 # If speaker paused for ~380ms after speaking, flush and transcribe
@@ -539,7 +562,9 @@ class DictationService(QObject):
             return
 
         text = (text or "").strip()
-        if not text:
+        if not text or is_dictation_hallucination(text):
+            if text:
+                _dbg(f"dictation-drop session={session_id} reason=hallucination text={text[:80]!r}")
             if self._state == DictationState.TRANSCRIBING:
                 self._set_state(DictationState.LISTENING)
             return

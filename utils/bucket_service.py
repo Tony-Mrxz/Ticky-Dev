@@ -256,6 +256,20 @@ def capture_mime(mime):
     return captured
 
 
+def capture_image(image, title="Screenshot"):
+    """Save a QImage directly into the Drop Bucket and return the stored entry."""
+    if image is None or image.isNull():
+        return None
+    _ensure_dir()
+    items = load_items()
+    seen = _existing_hashes(items)
+    item = _capture_bitmap(image, items, seen, title=title)
+    if item:
+        remaining = [it for it in items if it.get("id") != item.get("id")]
+        save_items([item] + remaining)
+    return item
+
+
 def _capture_url(url, items, seen):
     if not url.isValid():
         return None

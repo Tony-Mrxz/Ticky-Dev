@@ -27,7 +27,7 @@ class MetricCard(QFrame):
     """Clean minimalist card displaying Title and Live Usage value with optional hover action."""
     clean_finished_signal = Signal(bool)
 
-    def __init__(self, title: str, parent=None, action_callback=None, action_label="🧹 Clean"):
+    def __init__(self, title: str, parent=None, action_callback=None, action_label="Clean RAM"):
         super().__init__(parent)
         self.title_text = title
         self.raw_val_text = "--"

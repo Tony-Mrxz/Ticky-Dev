@@ -23,11 +23,11 @@ Developed by **Tony Mrxz**.
   - Wakes back to full opacity instantly on mouse hover, random task peeks, time announcements, or active reminder alerts.
 - **High-Contrast Border Outline**: Dynamically balanced border brightness maintains crisp separation and visibility across both vibrant wallpapers and jet-black backgrounds.
 
-### 📑 Multi-Page Interactive Carousel
-Glide across dedicated utility pages right from within the expanded island:
-- **Page 1 — Tasks & Action Hub**: Live digital clock, interactive task checklist with one-click completions, expandable quick-add capsule, and direct shortcuts to the AI Assistant, Timer, and Settings.
-- **Page 2 — Live Weather & Indian Festivals**: Real-time ambient weather updates, temperature, condition icons, high/low forecasts, and cultural celebration banners.
-- **Page 3 — System Telemetry & Mem Reduct**: Real-time CPU, GPU, RAM, Disk, and Battery diagnostics with built-in one-click memory optimization via Mem Reduct.
+- **Multi-Page Interactive Carousel**: Slide between **Tasks & Action Hub**, **Live Weather & Festivals**, and **System Telemetry & Mem Reduct** with one-click **Gaming Mode** and quick action buttons for **Add**, **Drop Bucket**, **Quick Screen Capture**, and **Ticky Drop**.
+- **Ticky Drop (Phone ↔ PC over Wi-Fi)**: Scan a QR code (or toggle Windows Mobile Hotspot + Wi-Fi QR) to transfer files at lossless quality via HTTP 206 streaming and 4 MB chunked uploads, with a **Send / Receive** mode toggle and **Accept / Decline** consent prompt.
+- **Quick Screen Capture**: Drag-select any screen region from the dashboard header to copy to clipboard and save directly into Drop Bucket.
+- **Gaming Mode & Pre-Game Boost**: Automatic fullscreen game detection plus a dashboard Gaming Mode toggle and optional Pre-Game Boost memory trim in Settings.
+- **Bluetooth & Charger Notch Alerts**: Live notch notifications showing Bluetooth device name + battery icon charge level, plus AC charger connection status.
 
 ### ⏱️ Compact Floating Timer
 - Streamlined floating timer pill with pause, resume, and reset controls.
@@ -131,9 +131,20 @@ Key configurable options include:
 
 ## 📜 What's New in v1.3.7
 
+- **Ticky Drop — Zero-App Phone ↔ PC File Transfer**:
+  - Built-in local HTTP server with QR code pairing (plus optional Windows Mobile Hotspot toggle & Wi-Fi auto-connect QR).
+  - Supports lossless PC → Phone streaming downloads (`HTTP 206 Range`, zero size cap) and Phone → PC 4 MB chunked uploads (up to 2 GiB + free-disk headroom check), clipboard text sharing, and one-click Bucket import.
+  - Segmented **Send / Receive** toggle inside the notch with an incoming **Accept / Decline** consent prompt showing total file count and size, plus server-side `HTTP 403` blocking if declined.
+- **Quick Screen Capture**:
+  - Added a dedicated crosshair capture button beside Bucket in the dashboard header to freeze the screen, drag-select any region, copy it to clipboard, and stage it straight into Drop Bucket.
+- **Gaming Mode & Pre-Game Boost**:
+  - Detects fullscreen games cleanly via native Windows APIs alongside a dashboard Gaming Mode toggle (`Ctrl`/quick pill + Hardware tab), optional Pre-Game Boost RAM trim toggle in Settings, and Hardware Monitor polish.
+- **Bluetooth & Charger Notch Notifications**:
+  - Displays clean toast alerts in the notch when Bluetooth devices connect (with device name and live battery percentage gauge) and when a laptop charger is plugged or unplugged.
+- **Calligraphic Startup Greeting & Icon Polish**:
+  - Displays a smooth animated `"Hello"` (`Freehand` font) on startup before the idle eyes appear, plus enlarged 20px dashboard header icons and clean HTTP keep-alive disconnect handling (`WinError 10054`).
 - **Packaged Whisper VAD Hotfix**:
-  - Bundled `faster_whisper` package data (`silero_vad_v6.onnx`) inside `Ticky.spec` and verified its presence in `build_installer.ps1`, fixing voice commands and offline dictation in the compiled `.exe`.
-  - Added an automatic `vad_filter=False` fallback in `WhisperWorkerThread` if the Silero ONNX asset is ever unavailable.
+  - Bundled `faster_whisper` package data (`silero_vad_v6.onnx`) inside `Ticky.spec` and added an automatic `vad_filter=False` fallback in `WhisperWorkerThread` so voice commands and dictation work reliably in the packaged `.exe`.
 
 ### Previous: v1.3.6
 

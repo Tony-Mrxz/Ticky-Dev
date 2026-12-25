@@ -43,6 +43,16 @@ SILENCE_FLUSH_S = 0.48
 MAX_UTTERANCE_S = 5.5
 ACTIVE_IDLE_TIMEOUT_S = 4.0
 COOLDOWN_AFTER_COMMAND_S = 0.65
+# Adaptive gating: track the mic's quiet-level RMS and keep the effective speech
+# threshold above it so room hum / HVAC / fan noise can't start a capture.
+NOISE_FLOOR_ALPHA = 0.02
+NOISE_FLOOR_MULTIPLIER = 4.0
+NOISE_FLOOR_MARGIN = 0.006
+# A single above-threshold 15ms window is usually a click or spike; require a few
+# consecutive windows before treating it as speech onset.
+SPEECH_ONSET_FRAMES = 3
+# Suppress the same command firing repeatedly from a single hallucination burst.
+COMMAND_DEDUPE_WINDOW_S = 3.0
 
 
 class VoiceCommandService(QObject):
@@ -71,6 +81,10 @@ class VoiceCommandService(QObject):
         self._external_mic_busy = False  # True while Dictation / AI Chat / Settings test uses mic
         self._in_flight_sessions = {}    # session_id -> require_wake_word (bool)
         self._last_command_ts = 0.0
+        self._noise_floor = 0.0          # smoothed RMS during silence
+        self._speech_frames = 0          # consecutive above-threshold pump windows
+        self._last_emitted_key = None    # dedupe of emitted commands
+        self._last_emitted_ts = 0.0
 
         # Speech segmentation buffers
         self._preroll: collections.deque[bytes] = collections.deque()
@@ -118,6 +132,7 @@ class VoiceCommandService(QObject):
             return
         self._external_mic_busy = busy
         if busy:
+            self._invalidate_in_flight()
             self._stop_stream()
         else:
             self._schedule_passive_resume(350)
@@ -129,6 +144,7 @@ class VoiceCommandService(QObject):
         enabled = config.load_voice_commands_enabled(True)
         wake_enabled = config.load_voice_wake_word_enabled(True)
         if not enabled:
+            self._invalidate_in_flight()
             self.cancel_active()
             self._stop_stream()
             return
@@ -177,6 +193,7 @@ class VoiceCommandService(QObject):
         """Abort push-to-command session."""
         if not self._active_mode:
             return
+        self._invalidate_in_flight()
         self._active_mode = False
         self._viz_timer.stop()
         self._stop_stream()
@@ -188,11 +205,20 @@ class VoiceCommandService(QObject):
     def shutdown(self) -> None:
         self._resume_timer.stop()
         self._viz_timer.stop()
+        self._invalidate_in_flight()
         self._stop_stream()
 
     # ------------------------------------------------------------------
     # Stream Lifecycle & Audio Pump
     # ------------------------------------------------------------------
+    def _invalidate_in_flight(self) -> None:
+        """Discard queued transcription results so cancelled sessions can't fire commands."""
+        if not self._in_flight_sessions:
+            return
+        self._in_flight_sessions.clear()
+        self.wake_processing.emit(False)
+        self.levels_updated.emit([0.0] * BAR_COUNT)
+
     def _on_dictation_state_changed(self, state: str) -> None:
         if state in (
             DictationState.STARTING.value,
@@ -200,6 +226,7 @@ class VoiceCommandService(QObject):
             DictationState.TRANSCRIBING.value,
             DictationState.STOPPING.value,
         ):
+            self._invalidate_in_flight()
             self._active_mode = False
             self._viz_timer.stop()
             self._stop_stream()
@@ -264,6 +291,8 @@ class VoiceCommandService(QObject):
         self._speech_start_ts = 0.0
         self._last_speech_ts = time.monotonic()
         self._current_level = 0.0
+        self._noise_floor = 0.0
+        self._speech_frames = 0
 
     def _push_preroll(self, data: bytes) -> None:
         max_bytes = int(self._sample_rate * 2 * PREROLL_SECONDS)
@@ -314,10 +343,16 @@ class VoiceCommandService(QObject):
         self._current_level = min(1.0, rms * 10.0)
         now = time.monotonic()
 
-        threshold = ACTIVE_SPEECH_RMS if self._active_mode else PASSIVE_SPEECH_RMS
+        base_threshold = ACTIVE_SPEECH_RMS if self._active_mode else PASSIVE_SPEECH_RMS
+        threshold = max(base_threshold, self._noise_floor * NOISE_FLOOR_MULTIPLIER + NOISE_FLOOR_MARGIN)
 
         if rms >= threshold:
+            self._speech_frames += 1
             if not self._is_speaking:
+                # One loud pump window is usually a click/spike; wait for sustained speech.
+                if self._speech_frames < SPEECH_ONSET_FRAMES:
+                    self._push_preroll(data)
+                    return
                 # Don't trigger another passive capture right during cooldown
                 if not self._active_mode and (now - self._last_command_ts) < COOLDOWN_AFTER_COMMAND_S:
                     self._push_preroll(data)
@@ -336,6 +371,10 @@ class VoiceCommandService(QObject):
             if (now - self._speech_start_ts) >= MAX_UTTERANCE_S:
                 self._flush_utterance()
         else:
+            self._speech_frames = 0
+            if not self._is_speaking:
+                # Quiet frame: slowly learn the ambient noise floor for adaptive gating.
+                self._noise_floor += (rms - self._noise_floor) * NOISE_FLOOR_ALPHA
             if self._is_speaking:
                 self._pcm_buffer.extend(data)
                 if (now - self._last_speech_ts) >= SILENCE_FLUSH_S:
@@ -417,7 +456,13 @@ class VoiceCommandService(QObject):
 
         cmd: Optional[VoiceCommand] = parse_voice_command(cleaned, require_wake_word=require_wake)
         if cmd is not None:
-            self._last_command_ts = time.monotonic()
+            now = time.monotonic()
+            key = (cmd.action, repr(sorted(cmd.params.items(), key=lambda kv: str(kv[0]))))
+            if key == self._last_emitted_key and (now - self._last_emitted_ts) < COMMAND_DEDUPE_WINDOW_S:
+                return
+            self._last_emitted_key = key
+            self._last_emitted_ts = now
+            self._last_command_ts = now
             self.command_recognized.emit(cmd)
         elif not require_wake:
             self.feedback_message.emit(f"Unknown: {cleaned[:32]}")
