@@ -3,7 +3,7 @@
 
 import re
 
-APP_VERSION = "1.3.7"
+APP_VERSION = "1.3.8"
 
 # Releases are published here by .github/workflows/build.yml; the repository has
 # to be public for the anonymous release check to answer.

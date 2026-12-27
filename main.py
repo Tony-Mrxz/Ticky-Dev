@@ -3,6 +3,14 @@
 
 import sys
 
+if "--ticky-hook" in sys.argv:
+    from utils.ticky_hook import run_hook_cli
+    sys.exit(run_hook_cli(sys.argv[1:]))
+
+if "--ticky-mcp" in sys.argv:
+    from utils.ticky_hook import run_mcp_stdio
+    sys.exit(run_mcp_stdio())
+
 class NullStream:
     def write(self, text):
         pass

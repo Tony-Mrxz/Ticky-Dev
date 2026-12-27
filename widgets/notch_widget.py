@@ -59,8 +59,24 @@ from widgets.notch_dashboard import (
 from utils.dictation_service import DictationService, DictationState
 from utils.voice_command_service import VoiceCommandService
 from utils.device_monitor import DeviceNotificationMonitor
+from utils.system_controls import VolumeKeyHookService
+from utils.agent_bridge_service import AgentBridgeService
 from utils.game_mode import GameModeMonitor, set_click_through
 from utils.ticky_drop_service import TickyDropService
+from widgets.notch_agent_alert import (
+    NotchAgentAlertWidget,
+    AGENT_ALERT_PADDING_X,
+    AGENT_ALERT_PADDING_Y,
+    preferred_alert_dimensions,
+)
+from widgets.notch_brightness import (
+    NotchBrightnessWidget,
+    SUN_SVG as BRIGHTNESS_SVG,
+    BRIGHTNESS_NOTCH_WIDTH,
+    BRIGHTNESS_NOTCH_HEIGHT,
+    BRIGHTNESS_PADDING_X,
+    BRIGHTNESS_PADDING_Y,
+)
 from widgets.notch_drop import (
     NotchDropWidget,
     DROP_NOTCH_WIDTH,
@@ -276,6 +292,7 @@ class NotchWidget(QWidget):
         self.hover_time_box = False
         self.hover_bucket_btn = False
         self.hover_game_btn = False
+        self.hover_brightness_btn = False
         self.hover_capture_btn = False
         self.hover_drop_btn = False
         self.is_active_focus = False
@@ -285,6 +302,7 @@ class NotchWidget(QWidget):
         self.add_btn_rect = QRect()
         self.bucket_btn_rect = QRect()
         self.game_btn_rect = QRect()
+        self.brightness_btn_rect = QRect()
         self.capture_btn_rect = QRect()
         self.drop_btn_rect = QRect()
         self._capture_overlay = None
@@ -437,6 +455,15 @@ class NotchWidget(QWidget):
         self.device_monitor.charger_connected.connect(self._on_charger_connected)
         if sys.platform == "win32":
             QTimer.singleShot(1600, self.device_monitor.start)
+
+        # Volume key hook: replace default Windows volume flyout with Notch OSD
+        self.volume_hook_service = VolumeKeyHookService(
+            enabled=config.load_volume_hud_enabled(True),
+            parent=self,
+        )
+        self.volume_hook_service.volume_changed.connect(self._on_system_volume_changed)
+        if sys.platform == "win32":
+            QTimer.singleShot(900, self.volume_hook_service.start)
 
         # Idle typing echo preference & Gaming Mode state
         self.idle_typing_echo_enabled = config.load_idle_typing_echo_enabled(True)
@@ -669,6 +696,38 @@ class NotchWidget(QWidget):
         self.ticky_drop_widget.hide()
         self.ticky_drop_widget.close_requested.connect(self.collapse_ticky_drop)
 
+        # Display Brightness subpage stage
+        self.brightness_in_notch = False
+        self.brightness_widget = NotchBrightnessWidget(parent=self)
+        self.brightness_widget.hide()
+        self.brightness_widget.close_requested.connect(self._on_brightness_back)
+        self.brightness_collapse_timer = QTimer(self)
+        self.brightness_collapse_timer.setSingleShot(True)
+        self.brightness_collapse_timer.setInterval(BUCKET_UNHOVER_TIMEOUT_MS)
+        self.brightness_collapse_timer.timeout.connect(self._on_brightness_unhover_timeout)
+
+        # Agent Bridge HUD stage (background AI tasks, permissions & input prompts)
+        self.agent_alert_in_notch = False
+        self._active_agent_alert = None
+        self._agent_alert_queue = []
+        self._unread_agent_alert = None
+        self._agent_alert_snapshot = None
+        self.agent_alert_restore_timer = QTimer(self)
+        self.agent_alert_restore_timer.setSingleShot(True)
+        self.agent_alert_restore_timer.timeout.connect(self._on_agent_alert_auto_timeout)
+
+        self.agent_alert_widget = NotchAgentAlertWidget(parent=self)
+        self.agent_alert_widget.hide()
+        self.agent_alert_widget.decision_made.connect(self._on_agent_decision_made)
+        self.agent_alert_widget.switch_requested.connect(self._on_agent_switch_requested)
+        self.agent_alert_widget.dismissed.connect(self._on_agent_dismissed)
+
+        self.agent_bridge_service = AgentBridgeService(parent=self)
+        self.agent_bridge_service.event_received.connect(self._on_agent_bridge_event)
+        self.agent_bridge_service.event_expired.connect(self._on_agent_bridge_expired)
+        if config.load_agent_bridge_enabled(True):
+            QTimer.singleShot(1100, self.agent_bridge_service.start)
+
         # Reminder due alert HUD state
         self.active_reminder_alert = None
         self.reminder_dismiss_rect = QRect()
@@ -851,7 +910,7 @@ class NotchWidget(QWidget):
             return False
         if getattr(self, "timer_in_notch", False) or getattr(self, "timer_is_running", False) or getattr(self, "media_in_notch", False) or getattr(self, "ai_chat_in_notch", False):
             return False
-        if getattr(self, "dictation_in_notch", False) or getattr(self, "app_search_in_notch", False) or getattr(self, "calendar_in_notch", False) or getattr(self, "bucket_in_notch", False) or getattr(self, "ticky_drop_in_notch", False):
+        if getattr(self, "dictation_in_notch", False) or getattr(self, "app_search_in_notch", False) or getattr(self, "calendar_in_notch", False) or getattr(self, "bucket_in_notch", False) or getattr(self, "ticky_drop_in_notch", False) or getattr(self, "brightness_in_notch", False) or getattr(self, "agent_alert_in_notch", False):
             return False
         if getattr(self, "weather_in_notch", False) or getattr(self, "hardware_in_notch", False) or getattr(self, "reminders_in_notch", False):
             return False
@@ -1162,6 +1221,8 @@ class NotchWidget(QWidget):
                     or getattr(self, "calendar_in_notch", False)
                     or getattr(self, "bucket_in_notch", False)
                     or getattr(self, "ticky_drop_in_notch", False)
+                    or getattr(self, "brightness_in_notch", False)
+                    or getattr(self, "agent_alert_in_notch", False)
                     or getattr(self, "empty_notes_showing", False)
                     or getattr(self, "timer_is_running", False)
                     or getattr(self, "add_expanded", False)
@@ -1198,7 +1259,27 @@ class NotchWidget(QWidget):
 
             any_key_down = False
 
-            if not self._is_hovered and not self.is_creating_task and not self.timer_in_notch and not getattr(self, "ai_chat_in_notch", False) and not getattr(self, "media_in_notch", False) and not getattr(self, "dictation_in_notch", False) and not getattr(self, "app_search_in_notch", False) and not getattr(self, "weather_in_notch", False) and not getattr(self, "hardware_in_notch", False) and not getattr(self, "calendar_in_notch", False) and not (ctrl_down or alt_down or win_down):
+            block_typing_echo = (
+                self._is_hovered
+                or self.is_creating_task
+                or self.timer_in_notch
+                or getattr(self, "ai_chat_in_notch", False)
+                or getattr(self, "media_in_notch", False)
+                or getattr(self, "dictation_in_notch", False)
+                or getattr(self, "app_search_in_notch", False)
+                or getattr(self, "weather_in_notch", False)
+                or getattr(self, "hardware_in_notch", False)
+                or getattr(self, "calendar_in_notch", False)
+                or getattr(self, "bucket_in_notch", False)
+                or getattr(self, "ticky_drop_in_notch", False)
+                or getattr(self, "brightness_in_notch", False)
+                or getattr(self, "agent_alert_in_notch", False)
+                or getattr(self, "status_toast_active", False)
+                or getattr(self, "active_reminder_alert", None) is not None
+                or getattr(self, "active_update_alert", None) is not None
+            )
+
+            if not block_typing_echo and not (ctrl_down or alt_down or win_down):
                 for vk in TYPING_KEYS:
                     is_down = bool(user32.GetAsyncKeyState(vk) & 0x8000)
                     was_down = self.key_states.get(vk, False)
@@ -1213,7 +1294,7 @@ class NotchWidget(QWidget):
                         )
 
                         if is_new_press or is_repeat:
-                            if (self.hello_peek_active or self.status_toast_active or self.time_peek_active or self.task_peek_active or 
+                            if (self.hello_peek_active or self.time_peek_active or self.task_peek_active or 
                                 self.expression_active or self.target_flat_eyes > 0 or 
                                 self.target_half_closed > 0 or self.override_pupil or 
                                 abs(self.target_eyes_offset_x) > 0.1):
@@ -1671,6 +1752,22 @@ class NotchWidget(QWidget):
             if hasattr(self, "ticky_drop_service") and self.ticky_drop_service:
                 self.ticky_drop_service.stop_server()
 
+        # 8g. Exit Brightness stage
+        if getattr(self, "brightness_in_notch", False) and entering_mode != "brightness":
+            self.brightness_in_notch = False
+            if hasattr(self, "brightness_widget") and self.brightness_widget:
+                self.brightness_widget.hide()
+            if hasattr(self, "brightness_collapse_timer"):
+                self.brightness_collapse_timer.stop()
+
+        # 8h. Exit Agent Alert stage
+        if getattr(self, "agent_alert_in_notch", False) and entering_mode != "agent_alert":
+            self.agent_alert_in_notch = False
+            if hasattr(self, "agent_alert_widget") and self.agent_alert_widget:
+                self.agent_alert_widget.hide()
+            if hasattr(self, "agent_alert_restore_timer"):
+                self.agent_alert_restore_timer.stop()
+
         # 0. High priority exit for reminder alert (takes priority over everything)
         if entering_mode == "reminder_alert":
             if getattr(self, "timer_in_notch", False):
@@ -2078,6 +2175,10 @@ class NotchWidget(QWidget):
             self.update_bucket_geometry()
         if getattr(self, "ticky_drop_in_notch", False) and hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget.isVisible():
             self.update_ticky_drop_geometry()
+        if getattr(self, "brightness_in_notch", False) and hasattr(self, "brightness_widget") and self.brightness_widget.isVisible():
+            self.update_brightness_geometry()
+        if getattr(self, "agent_alert_in_notch", False) and hasattr(self, "agent_alert_widget") and self.agent_alert_widget.isVisible():
+            self.update_agent_alert_geometry()
 
     def _suspend_reminders_list_for_creation(self):
         """Hide the reminders list child while a task/note editor owns the extended area."""
@@ -3956,6 +4057,12 @@ class NotchWidget(QWidget):
         if hasattr(self, "device_monitor") and self.device_monitor:
             self.device_monitor.stop()
             self.device_monitor.wait(500)
+        if hasattr(self, "volume_hook_service") and self.volume_hook_service:
+            self.volume_hook_service.stop()
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            self.brightness_widget.shutdown()
+        if hasattr(self, "agent_bridge_service") and self.agent_bridge_service:
+            self.agent_bridge_service.stop()
         if hasattr(self, "voice_command_service") and self.voice_command_service:
             self.voice_command_service.set_external_mic_busy(bool(listening))
         self.update()
@@ -4198,6 +4305,7 @@ class NotchWidget(QWidget):
             "calendar_in_notch": bool(getattr(self, "calendar_in_notch", False)),
             "bucket_in_notch": bool(getattr(self, "bucket_in_notch", False)),
             "ticky_drop_in_notch": bool(getattr(self, "ticky_drop_in_notch", False)),
+            "brightness_in_notch": bool(getattr(self, "brightness_in_notch", False)),
             "ai_chat_in_notch": bool(getattr(self, "ai_chat_in_notch", False)),
             "voice_answer_in_notch": bool(getattr(self, "voice_answer_in_notch", False)),
         }
@@ -4207,12 +4315,14 @@ class NotchWidget(QWidget):
         if hasattr(self, "sub_pill") and self.sub_pill and self.sub_pill.isVisible():
             self.sub_pill.hide()
         for attr in ("weather_widget", "hardware_widget", "dashboard_widget", "reminder_widget",
-                     "calendar_widget", "bucket_widget", "ticky_drop_widget", "ai_chat_widget", "app_search_widget"):
+                     "calendar_widget", "bucket_widget", "ticky_drop_widget", "brightness_widget",
+                     "agent_alert_widget", "ai_chat_widget", "app_search_widget"):
             w = getattr(self, attr, None)
             if w and w.isVisible():
                 w.hide()
         for flag in ("tasks_in_notch", "notes_in_notch", "reminders_in_notch", "calendar_in_notch",
-                     "bucket_in_notch", "ticky_drop_in_notch", "ai_chat_in_notch", "app_search_in_notch", "media_in_notch",
+                     "bucket_in_notch", "ticky_drop_in_notch", "brightness_in_notch", "agent_alert_in_notch", "ai_chat_in_notch",
+                     "app_search_in_notch", "media_in_notch",
                      "add_expanded", "empty_notes_showing", "empty_reminders_showing", "is_creating_task",
                      "is_creating_note", "is_creating_reminder", "voice_command_in_notch", "dictation_in_notch"):
             if hasattr(self, flag):
@@ -4267,6 +4377,9 @@ class NotchWidget(QWidget):
             return
         if snap.get("ticky_drop_in_notch"):
             self.show_ticky_drop_in_notch()
+            return
+        if snap.get("brightness_in_notch"):
+            self.show_brightness_in_notch()
             return
         if was_page == 1:
             self.show_weather_in_notch()
@@ -4394,7 +4507,24 @@ class NotchWidget(QWidget):
             "battery": battery_pct,
         })
 
+    def set_volume_hud_enabled(self, enabled: bool):
+        """Enable or disable interception of Windows volume keys for the notch HUD."""
+        if hasattr(self, "volume_hook_service") and self.volume_hook_service:
+            self.volume_hook_service.set_enabled(bool(enabled))
+
+    def _on_system_volume_changed(self, pct: int, muted: bool):
+        """Show compact Volume HUD pill inside the notch when volume keys are pressed."""
+        if not config.load_volume_hud_enabled(True):
+            return
+        label = "Muted" if muted else f"{int(pct)}%"
+        self.show_status_toast(
+            {"kind": "volume", "title": label, "volume": int(pct), "muted": bool(muted), "battery": None},
+            duration_ms=1650,
+        )
+
     def _calc_status_toast_width(self, data: dict) -> int:
+        if data.get("kind") == "volume":
+            return max(self.idle_w + 130, 264)
         font = QFont(config.load_font_family("DM Sans"))
         font.setPointSizeF(9.8)
         font.setWeight(QFont.Weight.DemiBold)
@@ -4406,11 +4536,18 @@ class NotchWidget(QWidget):
         return max(self.idle_w + 56, int(10.0 + 26.0 + 10.0 + text_w + 12.0 + right_w + 12.0))
 
     def show_status_toast(self, data: dict, duration_ms: int = 3800):
-        """Display a transient Bluetooth or Charger notification in the Dynamic Island."""
-        if not data or not config.load_device_notifications_enabled(True):
+        """Display a transient Bluetooth, Charger, Capture, or Volume HUD toast in the Dynamic Island."""
+        if not data:
             return
-        if getattr(self, "gaming_mode_active", False):
-            return
+        is_vol = data.get("kind") == "volume"
+        if is_vol:
+            if not config.load_volume_hud_enabled(True):
+                return
+        else:
+            if not config.load_device_notifications_enabled(True):
+                return
+            if getattr(self, "gaming_mode_active", False):
+                return
         if (
             getattr(self, "dictation_in_notch", False)
             or getattr(self, "voice_command_in_notch", False)
@@ -4425,23 +4562,27 @@ class NotchWidget(QWidget):
             QTimer.singleShot(1400, lambda d=dict(data), ms=duration_ms: self.show_status_toast(d, ms))
             return
 
-        if not self.status_toast_active and self._status_toast_snapshot is None:
-            self._status_toast_snapshot = self._snapshot_current_state()
-
-        self.cancel_idle_animations()
-        self.unhover_collapse_timer.stop()
-        self._clear_stage_overlays_for_peek()
+        was_active = bool(self.status_toast_active)
+        if not was_active:
+            if self._status_toast_snapshot is None:
+                self._status_toast_snapshot = self._snapshot_current_state()
+            self.cancel_idle_animations()
+            self.unhover_collapse_timer.stop()
+            self._clear_stage_overlays_for_peek()
+            self.target_eyes_scroll_y = 38.0
+            self.eyes_scroll_y = 38.0 if is_vol else self.eyes_scroll_y
+            self.status_toast_val = max(self.status_toast_val, 0.35 if is_vol else 0.0)
+            if not self.isVisible():
+                self.show()
+            self.wake_to_opaque(duration=180 if is_vol else 220)
+            self.ensure_stays_on_top()
 
         self.status_toast_data = dict(data)
         self.status_toast_active = True
-        self.target_eyes_scroll_y = 38.0
-        if not self.isVisible():
-            self.show()
-        self.wake_to_opaque(duration=220)
-        self.ensure_stays_on_top()
 
         target_w = self._calc_status_toast_width(self.status_toast_data)
-        self.animate_to(target_w, 40, duration=300, easing=QEasingCurve.Type.OutCubic)
+        if not was_active or abs(self.width() - target_w) > 2 or self.height() != 40:
+            self.animate_to(target_w, 40, duration=220 if is_vol else 300, easing=QEasingCurve.Type.OutCubic)
         self.status_toast_restore_timer.start(duration_ms)
         self.update()
 
@@ -4880,6 +5021,10 @@ class NotchWidget(QWidget):
             return BUCKET_NOTCH_WIDTH, BUCKET_NOTCH_HEIGHT
         if getattr(self, "ticky_drop_in_notch", False):
             return DROP_NOTCH_WIDTH, DROP_NOTCH_HEIGHT
+        if getattr(self, "brightness_in_notch", False):
+            return BRIGHTNESS_NOTCH_WIDTH, BRIGHTNESS_NOTCH_HEIGHT
+        if getattr(self, "agent_alert_in_notch", False):
+            return preferred_alert_dimensions(getattr(self, "_active_agent_alert", None))
         if page == 1:
             return WEATHER_NOTCH_WIDTH, WEATHER_NOTCH_HEIGHT
         elif page == 2:
@@ -4916,6 +5061,8 @@ class NotchWidget(QWidget):
                     or getattr(self, "calendar_in_notch", False)
                     or getattr(self, "bucket_in_notch", False)
                     or getattr(self, "ticky_drop_in_notch", False)
+                    or getattr(self, "brightness_in_notch", False)
+                    or getattr(self, "agent_alert_in_notch", False)
                     or getattr(self, "active_reminder_alert", None) is not None
                     or getattr(self, "active_update_alert", None) is not None)
 
@@ -5339,6 +5486,171 @@ class NotchWidget(QWidget):
             h = max(100, self.height() - DROP_PADDING_Y * 2)
             self.ticky_drop_widget.setGeometry((self.width() - w) // 2, DROP_PADDING_Y, w, h)
 
+    def show_brightness_in_notch(self):
+        """Open Display Brightness subpage with a live horizontal brightness bar."""
+        if not getattr(self, "brightness_in_notch", False):
+            self._exit_conflicting_modes("brightness")
+            self.brightness_in_notch = True
+            self._is_hovered = True
+        self.brightness_collapse_timer.stop()
+        self.cancel_idle_animations()
+        self.wake_to_opaque(duration=200)
+        if not self.isVisible():
+            self.show()
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            self.brightness_widget.refresh_brightness()
+            self.animate_to(BRIGHTNESS_NOTCH_WIDTH, BRIGHTNESS_NOTCH_HEIGHT)
+            self.update_brightness_geometry()
+            self.brightness_widget.show()
+            self.brightness_widget.raise_()
+        self.update()
+
+    def toggle_brightness_in_notch(self):
+        if getattr(self, "brightness_in_notch", False):
+            self.collapse_brightness()
+        else:
+            self.show_brightness_in_notch()
+
+    def collapse_brightness(self):
+        if not getattr(self, "brightness_in_notch", False):
+            return
+        self.brightness_in_notch = False
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            self.brightness_widget.hide()
+        self.brightness_collapse_timer.stop()
+        self.collapse_to_idle(force=True)
+
+    def _on_brightness_back(self):
+        """Return smoothly from Brightness subpage back to the hovered Dashboard."""
+        if not getattr(self, "brightness_in_notch", False):
+            return
+        self.brightness_in_notch = False
+        self.brightness_collapse_timer.stop()
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            self.brightness_widget.hide()
+        self._is_hovered = True
+        self.notch_page = 0
+        self.pick_random_task()
+        target_w, target_h = self._get_notch_page_dimensions(0)
+        self.animate_to(target_w, target_h)
+        self._update_notch_page_view()
+        self.update()
+
+    def _on_brightness_unhover_timeout(self):
+        if not getattr(self, "brightness_in_notch", False):
+            return
+        if self.geometry().contains(QCursor.pos()):
+            self.brightness_collapse_timer.start(BUCKET_UNHOVER_TIMEOUT_MS)
+            return
+        self.collapse_brightness()
+
+    def update_brightness_geometry(self):
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            w = min(BRIGHTNESS_NOTCH_WIDTH - BRIGHTNESS_PADDING_X * 2, max(160, self.width() - BRIGHTNESS_PADDING_X * 2))
+            h = max(48, self.height() - BRIGHTNESS_PADDING_Y * 2)
+            self.brightness_widget.setGeometry((self.width() - w) // 2, BRIGHTNESS_PADDING_Y, w, h)
+
+    # ------------------------------------------------------------------
+    # Agent Bridge Alert Lifecycle (Completions, Permissions & Inputs)
+    # ------------------------------------------------------------------
+    def _on_agent_bridge_event(self, event: dict):
+        if not isinstance(event, dict) or getattr(self, "gaming_mode_active", False):
+            return
+        if getattr(self, "agent_alert_in_notch", False):
+            self._agent_alert_queue.append(dict(event))
+            if hasattr(self, "agent_alert_widget") and self.agent_alert_widget and self._active_agent_alert:
+                self.agent_alert_widget.set_event(self._active_agent_alert, len(self._agent_alert_queue))
+            return
+        self._present_agent_alert(event)
+
+    def _present_agent_alert(self, event: dict):
+        if not isinstance(event, dict):
+            return
+        if self._agent_alert_snapshot is None and not getattr(self, "agent_alert_in_notch", False):
+            self._agent_alert_snapshot = self._snapshot_current_state()
+        self._exit_conflicting_modes("agent_alert")
+        self._unread_agent_alert = None
+        self._active_agent_alert = dict(event)
+        self.agent_alert_in_notch = True
+        self._is_hovered = True
+        self.agent_alert_restore_timer.stop()
+        self.cancel_idle_animations()
+        self.wake_to_opaque(duration=200)
+        if not self.isVisible():
+            self.show()
+        self.ensure_stays_on_top()
+
+        if hasattr(self, "agent_alert_widget") and self.agent_alert_widget:
+            self.agent_alert_widget.set_event(self._active_agent_alert, len(self._agent_alert_queue))
+            tw, th = preferred_alert_dimensions(self._active_agent_alert)
+            self.animate_to(tw, th)
+            self.update_agent_alert_geometry()
+            self.agent_alert_widget.show()
+            self.agent_alert_widget.raise_()
+            if self._active_agent_alert.get("kind") == "input" and self._active_agent_alert.get("requires_decision"):
+                self.activateWindow()
+                self.agent_alert_widget.input_edit.setFocus()
+
+        if self._active_agent_alert.get("kind") == "completed" and not self._active_agent_alert.get("requires_decision"):
+            self.agent_alert_restore_timer.start(7500)
+        self.update()
+
+    def _advance_or_close_agent_alert(self, store_unread: bool = False):
+        self.agent_alert_restore_timer.stop()
+        prev = self._active_agent_alert
+        if store_unread and prev and prev.get("kind") == "completed":
+            self._unread_agent_alert = dict(prev)
+
+        if self._agent_alert_queue:
+            nxt = self._agent_alert_queue.pop(0)
+            self._active_agent_alert = None
+            self._present_agent_alert(nxt)
+            return
+
+        snap = self._agent_alert_snapshot
+        self._agent_alert_snapshot = None
+        self._active_agent_alert = None
+        self.agent_alert_in_notch = False
+        if hasattr(self, "agent_alert_widget") and self.agent_alert_widget:
+            self.agent_alert_widget.hide()
+        if snap and snap.get("hovered") and not self._is_cursor_inside_notch_or_subpill():
+            snap = dict(snap)
+            snap["hovered"] = False
+        self._restore_state_snapshot(snap)
+        self.update()
+
+    def _on_agent_alert_auto_timeout(self):
+        if not getattr(self, "agent_alert_in_notch", False):
+            return
+        if self.geometry().contains(QCursor.pos()):
+            self.agent_alert_restore_timer.start(3500)
+            return
+        self._advance_or_close_agent_alert(store_unread=True)
+
+    def _on_agent_decision_made(self, event_id: str, decision: str, text: str):
+        if hasattr(self, "agent_bridge_service") and self.agent_bridge_service and event_id:
+            self.agent_bridge_service.resolve_event(event_id, decision, text)
+        self._advance_or_close_agent_alert(store_unread=False)
+
+    def _on_agent_switch_requested(self, event: dict):
+        if hasattr(self, "agent_bridge_service") and self.agent_bridge_service:
+            self.agent_bridge_service.switch_to_event_window(event)
+        self._advance_or_close_agent_alert(store_unread=False)
+
+    def _on_agent_dismissed(self, _event_id: str):
+        self._advance_or_close_agent_alert(store_unread=False)
+
+    def _on_agent_bridge_expired(self, event_id: str):
+        self._agent_alert_queue = [e for e in self._agent_alert_queue if e.get("id") != event_id]
+        if getattr(self, "agent_alert_in_notch", False) and self._active_agent_alert and self._active_agent_alert.get("id") == event_id:
+            self._advance_or_close_agent_alert(store_unread=False)
+
+    def update_agent_alert_geometry(self):
+        if hasattr(self, "agent_alert_widget") and self.agent_alert_widget:
+            w = max(220, self.width() - AGENT_ALERT_PADDING_X * 2)
+            h = max(56, self.height() - AGENT_ALERT_PADDING_Y * 2)
+            self.agent_alert_widget.setGeometry((self.width() - w) // 2, AGENT_ALERT_PADDING_Y, w, h)
+
     def _open_bucket_item(self, item_id):
         for item in bucket_service.load_items():
             if item.get("id") != item_id:
@@ -5466,6 +5778,10 @@ class NotchWidget(QWidget):
         if not force and getattr(self, "bucket_in_notch", False):
             return
         if not force and getattr(self, "ticky_drop_in_notch", False):
+            return
+        if not force and getattr(self, "brightness_in_notch", False):
+            return
+        if not force and getattr(self, "agent_alert_in_notch", False):
             return
         # A drag hovering the notch must not lose its drop target mid-flight.
         if getattr(self, "_drag_over", False):
@@ -5981,6 +6297,15 @@ class NotchWidget(QWidget):
 
     def cancel_idle_animations(self):
         """Immediately and cleanly interrupts any active idle animation."""
+        if getattr(self, "is_typing", False) or getattr(self, "typing_blend", 0.0) > 0.0 or getattr(self, "typed_text", ""):
+            self.is_typing = False
+            self.typing_blend = 0.0
+            self.typed_text = ""
+            if hasattr(self, "key_states"):
+                self.key_states.clear()
+            if hasattr(self, "key_down_time"):
+                self.key_down_time.clear()
+
         if getattr(self, "status_toast_active", False):
             self.status_toast_restore_timer.stop()
             self.status_toast_active = False
@@ -6198,6 +6523,18 @@ class NotchWidget(QWidget):
                 super().enterEvent(event)
             return
 
+        if getattr(self, "brightness_in_notch", False):
+            self.brightness_collapse_timer.stop()
+            if event:
+                super().enterEvent(event)
+            return
+
+        if getattr(self, "agent_alert_in_notch", False):
+            self.agent_alert_restore_timer.stop()
+            if event:
+                super().enterEvent(event)
+            return
+
         if getattr(self, "media_in_notch", False):
             self.notch_page = 0
             self.page_dot_rects = []
@@ -6274,6 +6611,19 @@ class NotchWidget(QWidget):
 
         if getattr(self, "ticky_drop_in_notch", False):
             # Keep QR / Ticky Drop open while user scans from phone until explicitly closed
+            if event:
+                super().leaveEvent(event)
+            return
+
+        if getattr(self, "brightness_in_notch", False):
+            self.brightness_collapse_timer.start(BUCKET_UNHOVER_TIMEOUT_MS)
+            if event:
+                super().leaveEvent(event)
+            return
+
+        if getattr(self, "agent_alert_in_notch", False):
+            if self._active_agent_alert and self._active_agent_alert.get("kind") == "completed":
+                self.agent_alert_restore_timer.start(4500)
             if event:
                 super().leaveEvent(event)
             return
@@ -6397,6 +6747,7 @@ class NotchWidget(QWidget):
                 self.hover_add_btn = False
                 self.hover_bucket_btn = False
                 self.hover_game_btn = False
+                self.hover_brightness_btn = False
                 self.hover_capture_btn = False
                 self.hover_drop_btn = False
                 self.timer_hover_play = False
@@ -6653,6 +7004,7 @@ class NotchWidget(QWidget):
                 new_hover_btn = self.add_btn_rect.contains(pos)
                 new_hover_bucket = self.bucket_btn_rect.contains(pos)
                 new_hover_game = self.game_btn_rect.contains(pos)
+                new_hover_brightness = self.brightness_btn_rect.contains(pos)
                 new_hover_capture = self.capture_btn_rect.contains(pos)
                 new_hover_drop = self.drop_btn_rect.contains(pos)
                 new_hover_card = self.task_card_rect.contains(pos)
@@ -6660,7 +7012,7 @@ class NotchWidget(QWidget):
                 new_hover_play = self.task_play_rect.contains(pos)
                 new_hover_time = hasattr(self, "time_box_rect") and self.time_box_rect.isValid() and self.time_box_rect.contains(pos)
 
-                if new_hover_btn or new_hover_bucket or new_hover_game or new_hover_capture or new_hover_drop or new_hover_card or new_hover_cb or new_hover_play or new_hover_time:
+                if new_hover_btn or new_hover_bucket or new_hover_game or new_hover_brightness or new_hover_capture or new_hover_drop or new_hover_card or new_hover_cb or new_hover_play or new_hover_time:
                     self.setCursor(Qt.CursorShape.PointingHandCursor)
                 else:
                     self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -6668,6 +7020,7 @@ class NotchWidget(QWidget):
                 if (new_hover_btn != self.hover_add_btn or
                     new_hover_bucket != self.hover_bucket_btn or
                     new_hover_game != self.hover_game_btn or
+                    new_hover_brightness != self.hover_brightness_btn or
                     new_hover_capture != self.hover_capture_btn or
                     new_hover_drop != self.hover_drop_btn or
                     new_hover_card != self.hover_card or
@@ -6677,6 +7030,7 @@ class NotchWidget(QWidget):
                     self.hover_add_btn = new_hover_btn
                     self.hover_bucket_btn = new_hover_bucket
                     self.hover_game_btn = new_hover_game
+                    self.hover_brightness_btn = new_hover_brightness
                     self.hover_capture_btn = new_hover_capture
                     self.hover_drop_btn = new_hover_drop
                     self.hover_card = new_hover_card
@@ -6753,6 +7107,12 @@ class NotchWidget(QWidget):
         if hasattr(self, "device_monitor") and self.device_monitor:
             self.device_monitor.stop()
             self.device_monitor.wait(500)
+        if hasattr(self, "volume_hook_service") and self.volume_hook_service:
+            self.volume_hook_service.stop()
+        if hasattr(self, "brightness_widget") and self.brightness_widget:
+            self.brightness_widget.shutdown()
+        if hasattr(self, "agent_bridge_service") and self.agent_bridge_service:
+            self.agent_bridge_service.stop()
         if hasattr(self, "voice_command_service") and self.voice_command_service:
             self.voice_command_service.shutdown()
         if hasattr(self, "lyrics_service") and self.lyrics_service:
@@ -6956,6 +7316,10 @@ class NotchWidget(QWidget):
                 self.update_bucket_geometry()
             if getattr(self, "ticky_drop_in_notch", False) and hasattr(self, "ticky_drop_widget") and self.ticky_drop_widget.isVisible():
                 self.update_ticky_drop_geometry()
+            if getattr(self, "brightness_in_notch", False) and hasattr(self, "brightness_widget") and self.brightness_widget.isVisible():
+                self.update_brightness_geometry()
+            if getattr(self, "agent_alert_in_notch", False) and hasattr(self, "agent_alert_widget") and self.agent_alert_widget.isVisible():
+                self.update_agent_alert_geometry()
 
         def on_anim_finished():
             self.ensure_stays_on_top()
@@ -7004,6 +7368,21 @@ class NotchWidget(QWidget):
 
             # Ticky Drop mode (child widgets handle clicks)
             if getattr(self, "ticky_drop_in_notch", False):
+                return
+
+            # Brightness subpage (child slider bar handles clicks)
+            if getattr(self, "brightness_in_notch", False):
+                return
+
+            # Agent Alert card (child widget handles clicks)
+            if getattr(self, "agent_alert_in_notch", False):
+                return
+
+            # Unseen completed agent alert -> clicking collapsed/idle notch re-opens it
+            if self._unread_agent_alert and self.height() < 56:
+                unread = self._unread_agent_alert
+                self._unread_agent_alert = None
+                self._present_agent_alert(unread)
                 return
 
             # Voice dictation or voice command cancel (×) - always interactive regardless of notch height
@@ -7198,6 +7577,9 @@ class NotchWidget(QWidget):
                     if self.game_btn_rect.contains(pos):
                         self.set_gaming_mode(source="manual")
                         return
+                    if self.brightness_btn_rect.contains(pos):
+                        self.show_brightness_in_notch()
+                        return
                     if hasattr(self, "time_box_rect") and self.time_box_rect.isValid() and self.time_box_rect.contains(pos):
                         self.toggle_calendar_in_notch()
                         return
@@ -7382,7 +7764,7 @@ class NotchWidget(QWidget):
             eyes_opacity = 1.0
             time_opacity = 0.0
         elif getattr(self, "status_toast_active", False):
-            eyes_opacity = 1.0
+            eyes_opacity = 0.0 if (isinstance(getattr(self, "status_toast_data", None), dict) and self.status_toast_data.get("kind") == "volume") else max(0.0, 1.0 - self.status_toast_val * 3.0)
             time_opacity = 0.0
         elif getattr(self, "time_peek_active", False):
             eyes_opacity = 1.0
@@ -7438,6 +7820,20 @@ class NotchWidget(QWidget):
         if getattr(self, "ticky_drop_in_notch", False):
             painter.restore()
             return
+
+        # Brightness Stage HUD
+        if getattr(self, "brightness_in_notch", False):
+            painter.restore()
+            return
+
+        # Agent Bridge Alert Stage HUD
+        if getattr(self, "agent_alert_in_notch", False):
+            painter.restore()
+            return
+
+        # Draw Volume / Bluetooth / Charger / Capture Status Toast Notification
+        if self.status_toast_val > 0.005 and getattr(self, "status_toast_active", False):
+            self.draw_status_toast(painter, w, h, self.status_toast_val, accent_color)
 
         # 1. Render Live Typewriter Text OR Cute Square Eyes (with silky smooth crossfade)
         if not getattr(self, "voice_answer_in_notch", False) and eyes_opacity > 0.001:
@@ -7541,13 +7937,16 @@ class NotchWidget(QWidget):
                             painter.setBrush(QBrush(glint_col))
                             painter.drawEllipse(QPointF(gx, gy), glint_r * (1.0 - 0.2 * self.current_half_closed), glint_r * (1.0 - 0.2 * self.current_half_closed))
 
+                if getattr(self, "_unread_agent_alert", None) and self.height() < 48 and not getattr(self, "status_toast_active", False):
+                    dot_col = QColor(self._unread_agent_alert.get("color") or "#38BDF8")
+                    dot_col.setAlphaF(min(1.0, eyes_blend))
+                    painter.setBrush(QBrush(dot_col))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawEllipse(QPointF(w - 14.0, h / 2.0), 3.6, 3.6)
+
             # Draw Startup "Hello" Peek (slow Freehand cursive reveal)
             if self.hello_opacity > 0.005 and eyes_opacity > 0.5:
                 self.draw_ground_hello_peek(painter, w, h, self.hello_opacity * eyes_opacity * (1.0 - self.typing_blend), accent_color)
-
-            # Draw Bluetooth / Charger Status Toast Notification
-            if self.status_toast_val > 0.005 and eyes_opacity > 0.5:
-                self.draw_status_toast(painter, w, h, self.status_toast_val * eyes_opacity * (1.0 - self.typing_blend), accent_color)
 
             # Draw Ground Time Peek (rolling down from top)
             if self.time_peek_val > 0.005 and eyes_opacity > 0.5:
@@ -7823,11 +8222,94 @@ class NotchWidget(QWidget):
             return
 
         kind = data.get("kind", "bluetooth")
-        title = str(data.get("title") or ("Charging" if kind == "charger" else "Bluetooth"))
-        battery = data.get("battery", None)
-
         slide_y = (1.0 - self.status_toast_val) * 7.0
         cy = (h / 2.0) + slide_y
+
+        if kind == "volume":
+            painter.save()
+            muted = bool(data.get("muted", False))
+            vol_pct = max(0, min(100, int(data.get("volume", 0))))
+            is_silent = muted or vol_pct == 0
+
+            # 1. Left speaker / mute circular badge
+            badge_d = 24.0
+            badge_x = 10.0
+            badge_y = cy - badge_d / 2.0
+            badge_cx = badge_x + badge_d / 2.0
+            badge_cy = cy
+
+            if muted:
+                badge_col = QColor(239, 68, 68, int(44 * opacity))
+                icon_col = QColor(248, 113, 113, int(250 * opacity))
+            else:
+                badge_col = QColor(accent_color)
+                badge_col.setAlpha(int(42 * opacity))
+                icon_col = QColor(255, 255, 255, int(245 * opacity))
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(badge_col))
+            painter.drawEllipse(QRectF(badge_x, badge_y, badge_d, badge_d))
+
+            # Speaker cone + waves or mute slash
+            cone = QPainterPath()
+            cone.moveTo(badge_cx - 5.2, badge_cy - 2.0)
+            cone.lineTo(badge_cx - 2.6, badge_cy - 2.0)
+            cone.lineTo(badge_cx + 0.8, badge_cy - 4.8)
+            cone.lineTo(badge_cx + 0.8, badge_cy + 4.8)
+            cone.lineTo(badge_cx - 2.6, badge_cy + 2.0)
+            cone.lineTo(badge_cx - 5.2, badge_cy + 2.0)
+            cone.closeSubpath()
+            painter.setBrush(QBrush(icon_col))
+            painter.drawPath(cone)
+
+            pen_w = QPen(icon_col, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen_w)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if is_silent:
+                painter.drawLine(QPointF(badge_cx + 2.4, badge_cy - 2.6), QPointF(badge_cx + 6.4, badge_cy + 2.6))
+                painter.drawLine(QPointF(badge_cx + 6.4, badge_cy - 2.6), QPointF(badge_cx + 2.4, badge_cy + 2.6))
+            else:
+                painter.drawArc(QRectF(badge_cx - 1.2, badge_cy - 3.2, 5.2, 6.4), -55 * 16, 110 * 16)
+                if vol_pct >= 45:
+                    painter.drawArc(QRectF(badge_cx - 0.8, badge_cy - 5.2, 8.2, 10.4), -55 * 16, 110 * 16)
+
+            # 2. Right % / Muted label
+            label_w = 40.0
+            right_edge = w - 11.0
+            lbl_rect = QRectF(right_edge - label_w, cy - 10.0, label_w, 20.0)
+            vol_font = QFont(config.load_font_family("DM Sans"))
+            vol_font.setPointSizeF(9.5)
+            vol_font.setWeight(QFont.Weight.Bold)
+            painter.setFont(vol_font)
+            lbl_col = QColor(248, 113, 113, int(245 * opacity)) if muted else QColor(255, 255, 255, int(245 * opacity))
+            painter.setPen(lbl_col)
+            painter.drawText(lbl_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "Mute" if muted else f"{vol_pct}%")
+
+            # 3. Horizontal volume fill bar in middle
+            bar_x = badge_x + badge_d + 11.0
+            bar_right = lbl_rect.left() - 10.0
+            bar_w = max(40.0, bar_right - bar_x)
+            bar_h = 6.0
+            bar_y = cy - bar_h / 2.0
+            bar_rect = QRectF(bar_x, bar_y, bar_w, bar_h)
+
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(QColor(255, 255, 255, int(32 * opacity))))
+            painter.drawRoundedRect(bar_rect, 3.0, 3.0)
+
+            fill_w = bar_w * (vol_pct / 100.0)
+            if fill_w > 0.5:
+                fill_col = QColor(148, 163, 184, int(190 * opacity)) if muted else QColor(accent_color)
+                if not muted:
+                    fill_col.setAlpha(int(235 * opacity))
+                painter.setBrush(QBrush(fill_col))
+                painter.drawRoundedRect(QRectF(bar_x, bar_y, max(bar_h, fill_w) if fill_w >= bar_h * 0.6 else fill_w, bar_h), 3.0, 3.0)
+
+            painter.restore()
+            return
+
+        title = str(data.get("title") or ("Charging" if kind == "charger" else "Bluetooth"))
+        battery = data.get("battery", None)
 
         painter.save()
 
@@ -8146,6 +8628,7 @@ class NotchWidget(QWidget):
         # Only the dashboard branch below re-arms these, so every other mode drops the hitboxes.
         self.bucket_btn_rect = QRect()
         self.game_btn_rect = QRect()
+        self.brightness_btn_rect = QRect()
         self.capture_btn_rect = QRect()
         self.drop_btn_rect = QRect()
 
@@ -8953,15 +9436,18 @@ class NotchWidget(QWidget):
             if getattr(self, "notch_page", 0) == 0:
                 has_task = bool(self.current_random_task)
                 dash_active = self._dashboard_page_active()
-                icon_gap = 8.0
-                dash_left_w = (add_btn_size + icon_gap) if dash_active else 0.0
-                dash_right_w = ((icon_gap + add_btn_size) * 3) if dash_active else 0.0
+                dash_box_pad_x = 5.0
+                dash_icon_gap = 4.0
+                dash_box_w = (dash_box_pad_x * 2.0) + (add_btn_size * 5.0) + (dash_icon_gap * 4.0)
+                dash_box_h = time_box_h
+                dash_left_w = (dash_box_w + gap_elements) if dash_active else 0.0
+                dash_right_w = 0.0
 
                 if has_task:
                     display_task = self.current_random_task
                     painter.setFont(font_task)
                     fm_task = painter.fontMetrics()
-                    max_task_text_w = 170.0 if dash_active else 220.0
+                    max_task_text_w = 148.0 if dash_active else 220.0
                     elided_task = fm_task.elidedText(display_task, Qt.TextElideMode.ElideRight, int(max_task_text_w))
                     w_task_text = float(fm_task.horizontalAdvance(elided_task))
 
@@ -8986,18 +9472,76 @@ class NotchWidget(QWidget):
                 start_x = max(margin_x, (w - curr_total_content_w) / 2.0)
 
                 # -------------------------------------------------------------
-                # 0. Gaming Mode Quick Button (beside Time in Dashboard header)
+                # 0. Bounded Quick-Actions Box (Game, Brightness, Bucket, Capture, Drop) left of Time
                 # -------------------------------------------------------------
                 if dash_active and p < 0.99:
-                    game_x = start_x
-                    game_y = top_cy - (add_btn_size / 2.0)
+                    dash_box_opacity = opacity * max(0.0, 1.0 - p * 1.5)
+                    dash_box_x = start_x
+                    dash_box_y = top_cy - (dash_box_h / 2.0)
+                    dash_box_rect = QRectF(dash_box_x, dash_box_y, dash_box_w, dash_box_h)
+
+                    d_bg = QColor(theme.SEC_CARD_COLOR)
+                    d_bg.setAlpha(int(152 * dash_box_opacity))
+                    d_border = QColor(theme.BORDER_COLOR)
+                    if not d_border.isValid():
+                        d_border = QColor(255, 255, 255, int(24 * dash_box_opacity))
+                    else:
+                        d_border.setAlpha(int(max(24, d_border.alpha()) * dash_box_opacity))
+                    painter.setBrush(QBrush(d_bg))
+                    painter.setPen(QPen(d_border, 1.0))
+                    painter.drawRoundedRect(dash_box_rect, 10.0, 10.0)
+
+                    step_x = add_btn_size + dash_icon_gap
+                    btn_y = top_cy - (add_btn_size / 2.0)
+
+                    game_x = dash_box_x + dash_box_pad_x
+                    bright_x = game_x + step_x
+                    bucket_x = bright_x + step_x
+                    capture_x = bucket_x + step_x
+                    drop_x = capture_x + step_x
+
                     if not self.add_expanded:
-                        self.game_btn_rect = QRect(int(game_x - 2), int(game_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                        self.game_btn_rect = QRect(int(game_x - 2), int(btn_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                        self.brightness_btn_rect = QRect(int(bright_x - 2), int(btn_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                        self.bucket_btn_rect = QRect(int(bucket_x - 2), int(btn_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                        self.capture_btn_rect = QRect(int(capture_x - 2), int(btn_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+                        self.drop_btn_rect = QRect(int(drop_x - 2), int(btn_y - 2), int(add_btn_size + 4), int(add_btn_size + 4))
+
                     game_active_flag = bool(getattr(self, "gaming_mode_active", False) or getattr(self, "gaming_mode_manual", False))
                     self._draw_header_circle_icon(
-                        painter, game_x, game_y, add_btn_size,
+                        painter, game_x, btn_y, add_btn_size,
                         GAME_MODE_SVG, self.hover_game_btn, game_active_flag,
-                        opacity * max(0.0, 1.0 - p * 1.5), accent_color,
+                        dash_box_opacity, accent_color,
+                    )
+                    self._draw_header_circle_icon(
+                        painter, bright_x, btn_y, add_btn_size,
+                        BRIGHTNESS_SVG, self.hover_brightness_btn, getattr(self, "brightness_in_notch", False),
+                        dash_box_opacity, accent_color,
+                    )
+                    self._draw_header_circle_icon(
+                        painter, bucket_x, btn_y, add_btn_size,
+                        BUCKET_SVG, self.hover_bucket_btn, False,
+                        dash_box_opacity, accent_color,
+                    )
+                    try:
+                        if len(bucket_service.load_items()) > 0:
+                            dot_r = 5.0
+                            dot_rect = QRectF(bucket_x + add_btn_size - dot_r - 1.0, btn_y + 1.0, dot_r, dot_r)
+                            painter.setBrush(QBrush(QColor(accent_color)))
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.drawEllipse(dot_rect)
+                    except Exception:
+                        pass
+
+                    self._draw_header_circle_icon(
+                        painter, capture_x, btn_y, add_btn_size,
+                        SCREEN_CAPTURE_SVG, self.hover_capture_btn, False,
+                        dash_box_opacity, accent_color,
+                    )
+                    self._draw_header_circle_icon(
+                        painter, drop_x, btn_y, add_btn_size,
+                        TICKY_DROP_SVG, self.hover_drop_btn, False,
+                        dash_box_opacity, accent_color,
                     )
 
                 # -------------------------------------------------------------
@@ -9163,49 +9707,6 @@ class NotchWidget(QWidget):
                     p_len = 5.0
                     painter.drawLine(QPointF(ac_x - p_len, ac_y), QPointF(ac_x + p_len, ac_y))
                     painter.drawLine(QPointF(ac_x, ac_y - p_len), QPointF(ac_x, ac_y + p_len))
-
-                    # Bucket and Quick Screen Capture buttons sit beside Add on the dashboard header.
-                    if dash_active:
-                        bucket_x = add_btn_x + add_btn_size + icon_gap
-                        bucket_y = top_cy - (add_btn_size / 2.0)
-                        self.bucket_btn_rect = QRect(int(bucket_x - 2), int(bucket_y - 2),
-                                                     int(add_btn_size + 4), int(add_btn_size + 4))
-                        self._draw_header_circle_icon(
-                            painter, bucket_x, bucket_y, add_btn_size,
-                            BUCKET_SVG, self.hover_bucket_btn, False,
-                            norm_opacity, accent_color,
-                        )
-
-                        # Small accent badge dot when bucket contains items
-                        try:
-                            if len(bucket_service.load_items()) > 0:
-                                dot_r = 5.0
-                                dot_rect = QRectF(bucket_x + add_btn_size - dot_r - 1.0, bucket_y + 1.0, dot_r, dot_r)
-                                painter.setBrush(QBrush(QColor(accent_color)))
-                                painter.setPen(Qt.PenStyle.NoPen)
-                                painter.drawEllipse(dot_rect)
-                        except Exception:
-                            pass
-
-                        capture_x = bucket_x + add_btn_size + icon_gap
-                        capture_y = bucket_y
-                        self.capture_btn_rect = QRect(int(capture_x - 2), int(capture_y - 2),
-                                                      int(add_btn_size + 4), int(add_btn_size + 4))
-                        self._draw_header_circle_icon(
-                            painter, capture_x, capture_y, add_btn_size,
-                            SCREEN_CAPTURE_SVG, self.hover_capture_btn, False,
-                            norm_opacity, accent_color,
-                        )
-
-                        drop_x = capture_x + add_btn_size + icon_gap
-                        drop_y = bucket_y
-                        self.drop_btn_rect = QRect(int(drop_x - 2), int(drop_y - 2),
-                                                   int(add_btn_size + 4), int(add_btn_size + 4))
-                        self._draw_header_circle_icon(
-                            painter, drop_x, drop_y, add_btn_size,
-                            TICKY_DROP_SVG, self.hover_drop_btn, False,
-                            norm_opacity, accent_color,
-                        )
                 else:
                     self.task_card_rect = QRect()
                     self.task_cb_rect = QRect()

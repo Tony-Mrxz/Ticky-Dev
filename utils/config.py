@@ -582,6 +582,61 @@ def save_device_notifications_enabled(value: bool):
     save_config({"device_notifications_enabled": bool(value)})
 
 
+def load_volume_hud_enabled(default_value=True):
+    """Load whether Ticky intercepts system volume keys to show its own notch HUD."""
+    return bool(load_config().get("volume_hud_enabled", default_value))
+
+
+def save_volume_hud_enabled(value: bool):
+    """Save whether Ticky intercepts system volume keys to show its own notch HUD."""
+    save_config({"volume_hud_enabled": bool(value)})
+
+
+DEFAULT_AGENT_BRIDGE_PRESETS = {
+    "antigravity": {"enabled": True, "notify_done": True, "gate_permissions": True, "alert_input": True},
+    "claude_code": {"enabled": True, "notify_done": True, "gate_permissions": True, "alert_input": True},
+    "opencode": {"enabled": True, "notify_done": True, "gate_permissions": True, "alert_input": True},
+    "qoder": {"enabled": True, "notify_done": True, "gate_permissions": True, "alert_input": True},
+}
+
+
+def load_agent_bridge_enabled(default_value=True):
+    """Load whether Ticky's local Agent Bridge HTTP server is enabled."""
+    return bool(load_config().get("agent_bridge_enabled", default_value))
+
+
+def save_agent_bridge_enabled(value: bool):
+    save_config({"agent_bridge_enabled": bool(value)})
+
+
+def load_agent_bridge_presets():
+    """Load per-agent preset flags for Antigravity, Claude Code, OpenCode, and Qoder."""
+    saved = load_config().get("agent_bridge_presets", {})
+    out = {k: dict(v) for k, v in DEFAULT_AGENT_BRIDGE_PRESETS.items()}
+    if isinstance(saved, dict):
+        for k, v in saved.items():
+            if k in out and isinstance(v, dict):
+                for fk in ("enabled", "notify_done", "gate_permissions", "alert_input"):
+                    if fk in v:
+                        out[k][fk] = bool(v[fk])
+    return out
+
+
+def save_agent_bridge_presets(presets: dict):
+    if isinstance(presets, dict):
+        save_config({"agent_bridge_presets": presets})
+
+
+def load_agent_bridge_custom_agents():
+    """Load user-linked custom AI agents for Ticky Agent Bridge."""
+    raw = load_config().get("agent_bridge_custom_agents", [])
+    return list(raw) if isinstance(raw, list) else []
+
+
+def save_agent_bridge_custom_agents(agents: list):
+    save_config({"agent_bridge_custom_agents": list(agents or [])})
+
+
 
 
 

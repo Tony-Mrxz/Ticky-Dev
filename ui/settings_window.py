@@ -447,6 +447,7 @@ class SettingsWindow(QWidget):
             ("Weather", 5),
             ("Hardware Monitor", 6),
             ("Shortcuts", 7),
+            ("Agent Bridge", 8),
         ]
         
         for name, idx in sidebar_items:
@@ -692,6 +693,12 @@ class SettingsWindow(QWidget):
         self.switch_device_alerts = ToggleSwitch(window_section)
         self.switch_device_alerts.setChecked(config.load_device_notifications_enabled(True))
         _add_gen_row(window_inner, "Bluetooth & Charger Alerts", "Show dynamic notch toasts when Bluetooth devices connect or charger plugs in", self.switch_device_alerts)
+
+        _add_divider(window_inner)
+
+        self.switch_volume_hud = ToggleSwitch(window_section)
+        self.switch_volume_hud.setChecked(config.load_volume_hud_enabled(True))
+        _add_gen_row(window_inner, "Notch Volume HUD", "Suppress the default Windows volume flyout and show volume inside Ticky", self.switch_volume_hud)
 
         # Gaming Mode Card
         gaming_section = QFrame(gen_content)
@@ -2406,6 +2413,11 @@ class SettingsWindow(QWidget):
         page_shortcuts_layout.addLayout(sc_btn_layout)
         
         self.stacked_widget.addWidget(page_shortcuts)
+
+        # --- Page 9: Agent Bridge ---
+        from widgets.agent_bridge_settings import AgentBridgeSettingsPage
+        self.agent_bridge_page = AgentBridgeSettingsPage(self, self.stacked_widget)
+        self.stacked_widget.addWidget(self.agent_bridge_page)
         
         # Initialize dynamic welcome guide
         self.on_ai_provider_changed(self.combo_provider.currentText())
@@ -2468,9 +2480,12 @@ class SettingsWindow(QWidget):
             "AI Config",
             "Weather Settings",
             "Hardware Monitor",
-            "Keyboard Shortcuts"
+            "Keyboard Shortcuts",
+            "Agent Bridge"
         ]
         self.lbl_page_title.setText(titles[index])
+        if index == 8 and hasattr(self, "agent_bridge_page"):
+            self.agent_bridge_page.refresh_status()
         
         # Update sidebar buttons style
         for i, btn in enumerate(self.sidebar_buttons):
@@ -2773,6 +2788,12 @@ class SettingsWindow(QWidget):
             config.save_startup_hello_enabled(self.switch_startup_hello.isChecked())
         if hasattr(self, "switch_device_alerts"):
             config.save_device_notifications_enabled(self.switch_device_alerts.isChecked())
+        if hasattr(self, "switch_volume_hud"):
+            vol_enabled = self.switch_volume_hud.isChecked()
+            config.save_volume_hud_enabled(vol_enabled)
+            notch = self._get_notch()
+            if notch and hasattr(notch, "set_volume_hud_enabled"):
+                notch.set_volume_hud_enabled(vol_enabled)
         if hasattr(self, "switch_gaming_mode"):
             config.save_gaming_mode_enabled(self.switch_gaming_mode.isChecked())
         if hasattr(self, "switch_gaming_auto"):

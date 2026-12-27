@@ -1,6 +1,6 @@
 # Ticky — Premium Desktop Companion for Windows
 
-[![Version](https://img.shields.io/badge/version-1.3.7-00E5FF.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.3.8-00E5FF.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev)
 [![Python](https://img.shields.io/badge/python-3.14-3776AB.svg?style=flat-square)](https://www.python.org/)
 [![Framework](https://img.shields.io/badge/UI-PySide6%20%2F%20Qt-41CD52.svg?style=flat-square)](https://www.qt.io/)
@@ -62,9 +62,9 @@ Developed by **Tony Mrxz**.
 ## 🚀 Installation
 
 ### Windows Installer (Recommended)
-Download the latest `Ticky-Setup-1.3.7.exe` from [Releases](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest).
+Download the latest `Ticky-Setup-1.3.8.exe` from [Releases](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest).
 
-1. Run `Ticky-Setup-1.3.7.exe`.
+1. Run `Ticky-Setup-1.3.8.exe`.
 2. Installs per-user into `%LOCALAPPDATA%\Programs\Ticky` (no administrator privileges required).
 3. Completely self-contained: bundles the Python runtime, all Qt libraries, and the offline Whisper speech model.
 4. Auto-update checks seamlessly alert you when newer builds are released.
@@ -108,7 +108,7 @@ python main.py
 # Skip initial smoke launch check:
 .\build_installer.ps1 -SkipSmoke
 ```
-The compiled installer will be written to `installer\output\Ticky-Setup-1.3.7.exe`.
+The compiled installer will be written to `installer\output\Ticky-Setup-1.3.8.exe`.
 
 ---
 
@@ -129,7 +129,20 @@ Key configurable options include:
 
 ---
 
-## 📜 What's New in v1.3.7
+## 📜 What's New in v1.3.8
+
+- **Ticky Agent Bridge (Background AI Control Center)**:
+  - Connects **Antigravity**, **Claude Code**, **OpenCode**, **Qoder**, and custom user-linked agents via an authenticated local HTTP loopback bridge (`--ticky-hook`, `--ticky-mcp`, and webhooks).
+  - Surfaces **Task Completed** summaries with a 1-click **`Switch`** button back to the agent's window, blocking **`Allow` / `Deny`** permission prompts, and 1-tap choice chips / inline text replies directly inside the notch with agent brand SVG emblems.
+  - Added the **Settings → Agent Bridge** page with one-click hook linkers (`~/.gemini/config/hooks.json` & `~/.claude/settings.json`), copyable MCP/hook configs, custom agent linking, and live preview test buttons.
+  - Active Agent Bridge cards and HUD toasts preempt idle typing echo cleanly so notifications never get swallowed while typing.
+- **Notch Volume HUD (Suppresses Windows Flyout)**:
+  - Intercepts `VK_VOLUME_UP`, `VK_VOLUME_DOWN`, and `VK_VOLUME_MUTE` before Explorer draws the default Windows volume flyout, adjusting Core Audio master volume directly and rendering a compact Dynamic Island volume pill (`Notch Volume HUD` toggle in Settings) with flicker-free key spam handling.
+- **Display Brightness Subpage & Bounded Action Box**:
+  - Grouped **Game Mode**, **Brightness**, **Bucket**, **Quick Screen Capture**, and **Ticky Drop** into a single bounded action box to the left of the clock in the dashboard header.
+  - Clicking **Brightness** opens an interactive horizontal brightness slider subpage backed by WMI (laptops) and DDC/CI (`dxva2.dll`, external monitors).
+
+### Previous: v1.3.7
 
 - **Ticky Drop — Zero-App Phone ↔ PC File Transfer**:
   - Built-in local HTTP server with QR code pairing (plus optional Windows Mobile Hotspot toggle & Wi-Fi auto-connect QR).
