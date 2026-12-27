@@ -63,7 +63,11 @@ def build_release_info(payload):
     page_url = payload.get("html_url") or ""
     if not asset:
         return None
-    version = parse_version(asset.get("name") or "") or parse_version(payload.get("tag_name") or "")
+    version = (
+        parse_version(asset.get("name") or "")
+        or parse_version(payload.get("tag_name") or "")
+        or parse_version(payload.get("name") or "")
+    )
     download_url = asset.get("browser_download_url") or ""
     if not version or not (download_url or page_url):
         return None
