@@ -715,7 +715,7 @@ class SettingsWindow(QWidget):
         _add_divider(gaming_inner)
 
         self.switch_gaming_auto = ToggleSwitch(gaming_section)
-        self.switch_gaming_auto.setChecked(config.load_gaming_mode_auto(True))
+        self.switch_gaming_auto.setChecked(config.load_gaming_mode_auto(False))
         self.switch_gaming_auto.toggled.connect(self.on_gaming_auto_toggled)
         _add_gen_row(gaming_inner, "Auto-Detect Fullscreen Games", "Automatically enter Gaming Mode when a fullscreen game or app is active", self.switch_gaming_auto)
 

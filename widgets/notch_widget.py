@@ -7937,13 +7937,6 @@ class NotchWidget(QWidget):
                             painter.setBrush(QBrush(glint_col))
                             painter.drawEllipse(QPointF(gx, gy), glint_r * (1.0 - 0.2 * self.current_half_closed), glint_r * (1.0 - 0.2 * self.current_half_closed))
 
-                if getattr(self, "_unread_agent_alert", None) and self.height() < 48 and not getattr(self, "status_toast_active", False):
-                    dot_col = QColor(self._unread_agent_alert.get("color") or "#38BDF8")
-                    dot_col.setAlphaF(min(1.0, eyes_blend))
-                    painter.setBrush(QBrush(dot_col))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.drawEllipse(QPointF(w - 14.0, h / 2.0), 3.6, 3.6)
-
             # Draw Startup "Hello" Peek (slow Freehand cursive reveal)
             if self.hello_opacity > 0.005 and eyes_opacity > 0.5:
                 self.draw_ground_hello_peek(painter, w, h, self.hello_opacity * eyes_opacity * (1.0 - self.typing_blend), accent_color)
@@ -8107,7 +8100,7 @@ class NotchWidget(QWidget):
 
     def refresh_gaming_mode_state(self):
         """Enter, update style of, or exit Gaming Mode cleanly."""
-        auto_enabled = config.load_gaming_mode_auto(True)
+        auto_enabled = config.load_gaming_mode_auto(False)
         should_be_active = bool(self.gaming_mode_manual or (auto_enabled and self.gaming_mode_auto_active))
         prev_active = bool(self.gaming_mode_active)
 
@@ -8148,6 +8141,9 @@ class NotchWidget(QWidget):
 
             snap = self._pre_game_snapshot
             self._pre_game_snapshot = None
+            if (snap is None or snap.get("visible", True)) and not self.isVisible():
+                self.show()
+                self.ensure_stays_on_top()
             self._restore_state_snapshot(snap)
             self.gaming_mode_changed.emit(False)
 
@@ -10294,7 +10290,9 @@ class NotchWidget(QWidget):
         cur_gap = 3.0
 
         if not raw_text:
-            # Empty text: center cursor bar
+            if not getattr(self, "is_typing", False):
+                return
+            # Empty text: center cursor bar while actively typing
             total_content_w = cur_w
             target_start_x = (w - total_content_w) / 2.0
             cy = h / 2.0

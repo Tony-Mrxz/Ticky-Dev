@@ -16,12 +16,19 @@ from ctypes import wintypes
 
 from PySide6.QtCore import QThread, Signal
 
-# QUERY_USER_NOTIFICATION_STATE values that indicate fullscreen / busy playback
-_QUNS_BUSY = 2
+# QUERY_USER_NOTIFICATION_STATE: only D3D exclusive fullscreen reliably means a game
 _QUNS_RUNNING_D3D_FULL_SCREEN = 3
-_QUNS_PRESENTATION_MODE = 4
 
 _DESKTOP_CLASSES = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd"}
+_NON_GAME_EXES = {
+    "explorer.exe", "shellexperiencehost.exe", "searchhost.exe", "startmenuexperiencehost.exe",
+    "applicationframehost.exe", "lockapp.exe",
+    "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe",
+    "code.exe", "antigravity.exe", "cursor.exe", "qoder.exe", "windsurf.exe", "pycharm64.exe",
+    "idea64.exe", "devenv.exe", "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe",
+    "discord.exe", "spotify.exe", "slack.exe", "teams.exe", "ms-teams.exe", "zoom.exe",
+    "obs64.exe", "vlc.exe", "mpv.exe",
+}
 
 
 if sys.platform == "win32":
@@ -35,10 +42,30 @@ if sys.platform == "win32":
 
     _user32 = ctypes.windll.user32
     _shell32 = ctypes.windll.shell32
+    _kernel32 = ctypes.windll.kernel32
+
+
+def _process_exe_name(pid: int) -> str:
+    if sys.platform != "win32" or not pid:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h_proc = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, wintypes.DWORD(pid))
+    if not h_proc:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if _kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+            return os.path.basename(buf.value).lower()
+    except Exception:
+        pass
+    finally:
+        _kernel32.CloseHandle(h_proc)
+    return ""
 
 
 def is_fullscreen_app_active() -> bool:
-    """True when a third-party fullscreen or borderless game/app owns the foreground."""
+    """True only when an actual third-party fullscreen/exclusive game owns the foreground."""
     if sys.platform != "win32":
         return False
 
@@ -47,10 +74,10 @@ def is_fullscreen_app_active() -> bool:
         if not hwnd:
             return False
 
-        # Never treat Ticky's own windows or the Windows desktop/taskbar as a game
+        # Never treat Ticky's own windows or the Windows desktop/taskbar/browsers/IDEs as a game
         pid = wintypes.DWORD()
         _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value == os.getpid():
+        if not pid.value or pid.value == os.getpid():
             return False
 
         cls_buf = ctypes.create_unicode_buffer(64)
@@ -58,13 +85,16 @@ def is_fullscreen_app_active() -> bool:
         if cls_buf.value.strip().lower() in _DESKTOP_CLASSES:
             return False
 
-        # 1. Direct3D exclusive fullscreen / Windows Busy state
+        if _process_exe_name(int(pid.value)) in _NON_GAME_EXES:
+            return False
+
+        # 1. Direct3D exclusive fullscreen (ignore QUNS_BUSY / Presentation Mode)
         quns = ctypes.c_int(0)
         if _shell32.SHQueryUserNotificationState(ctypes.byref(quns)) == 0:
-            if quns.value in (_QUNS_BUSY, _QUNS_RUNNING_D3D_FULL_SCREEN, _QUNS_PRESENTATION_MODE):
+            if quns.value == _QUNS_RUNNING_D3D_FULL_SCREEN:
                 return True
 
-        # 2. Borderless fullscreen check (foreground window covers entire monitor without caption)
+        # 2. True borderless fullscreen check (covering entire monitor with no caption or maximize box)
         if not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
             return False
 
@@ -88,11 +118,11 @@ def is_fullscreen_app_active() -> bool:
             and rect.bottom >= m.bottom
         )
         if covers_monitor:
-            # Exclude maximized desktop browsers/IDEs that still show a standard title caption bar
             GWL_STYLE = -16
             WS_CAPTION = 0x00C00000
+            WS_MAXIMIZEBOX = 0x00010000
             style = _user32.GetWindowLongW(hwnd, GWL_STYLE)
-            if (style & WS_CAPTION) != WS_CAPTION:
+            if (style & WS_CAPTION) != WS_CAPTION and (style & WS_MAXIMIZEBOX) == 0:
                 return True
     except Exception:
         return False

@@ -520,7 +520,7 @@ def save_gaming_mode_enabled(value: bool):
     save_config({"gaming_mode_enabled": bool(value)})
 
 
-def load_gaming_mode_auto(default_value=True):
+def load_gaming_mode_auto(default_value=False):
     """Load whether fullscreen games automatically trigger Gaming Mode."""
     return bool(load_config().get("gaming_mode_auto", default_value))
 
