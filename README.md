@@ -1,6 +1,6 @@
 # Ticky — Premium Desktop Companion for Windows
 
-[![Version](https://img.shields.io/badge/version-1.3.8-00E5FF.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.3.9-00E5FF.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D4.svg?style=flat-square)](https://github.com/Tony-Mrxz/Ticky-Dev)
 [![Python](https://img.shields.io/badge/python-3.14-3776AB.svg?style=flat-square)](https://www.python.org/)
 [![Framework](https://img.shields.io/badge/UI-PySide6%20%2F%20Qt-41CD52.svg?style=flat-square)](https://www.qt.io/)
@@ -62,9 +62,9 @@ Developed by **Tony Mrxz**.
 ## 🚀 Installation
 
 ### Windows Installer (Recommended)
-Download the latest `Ticky-Setup-1.3.8.exe` from [Releases](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest).
+Download the latest `Ticky-Setup-1.3.9.exe` from [Releases](https://github.com/Tony-Mrxz/Ticky-Dev/releases/latest).
 
-1. Run `Ticky-Setup-1.3.8.exe`.
+1. Run `Ticky-Setup-1.3.9.exe`.
 2. Installs per-user into `%LOCALAPPDATA%\Programs\Ticky` (no administrator privileges required).
 3. Completely self-contained: bundles the Python runtime, all Qt libraries, and the offline Whisper speech model.
 4. Auto-update checks seamlessly alert you when newer builds are released.
@@ -108,7 +108,7 @@ python main.py
 # Skip initial smoke launch check:
 .\build_installer.ps1 -SkipSmoke
 ```
-The compiled installer will be written to `installer\output\Ticky-Setup-1.3.8.exe`.
+The compiled installer will be written to `installer\output\Ticky-Setup-1.3.9.exe`.
 
 ---
 
@@ -129,7 +129,13 @@ Key configurable options include:
 
 ---
 
-## 📜 What's New in v1.3.8
+## 📜 What's New in v1.3.9
+
+- **Visibility & Idle Notch Hotfix**:
+  - Fixed unexpected auto-hiding on Windows desktops caused by Gaming Mode treating `QUNS_BUSY` / frameless desktop apps as fullscreen games (`gaming_mode_auto` now defaults to opt-in `False` and excludes browsers, IDEs, terminals, and Windows shell overlays).
+  - Removed the stray dot on the idle notch interface (`_unread_agent_alert` idle dot) and prevented empty-text typing caret slivers during fade-out.
+
+### Previous: v1.3.8
 
 - **Ticky Agent Bridge (Background AI Control Center)**:
   - Connects **Antigravity**, **Claude Code**, **OpenCode**, **Qoder**, and custom user-linked agents via an authenticated local HTTP loopback bridge (`--ticky-hook`, `--ticky-mcp`, and webhooks).
